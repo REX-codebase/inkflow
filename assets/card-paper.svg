@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 310" width="580" height="310">
+  <defs>
+    <filter id="grain4" x="0%" y="0%" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.7" numOctaves="3" seed="8" result="n"/>
+      <feColorMatrix type="matrix" values="0 0 0 0 0.45  0 0 0 0 0.40  0 0 0 0 0.30  0 0 0 0.04 0" in="n" result="cn"/>
+      <feComposite operator="over" in="cn" in2="SourceGraphic"/>
+    </filter>
+    <filter id="watercolor" x="-15%" y="-15%" width="130%" height="130%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.045" numOctaves="4" seed="14" result="w"/>
+      <feDisplacementMap in="SourceGraphic" in2="w" scale="11" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <radialGradient id="washYellow" cx="45%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#f9e38a" stop-opacity="0.78"/>
+      <stop offset="72%" stop-color="#f2cf66" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#d8a238" stop-opacity="0.45"/>
+    </radialGradient>
+    <radialGradient id="washOchre" cx="50%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#d8b074" stop-opacity="0.65"/>
+      <stop offset="75%" stop-color="#b7864a" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#8b5c2b" stop-opacity="0.55"/>
+    </radialGradient>
+    <radialGradient id="inkBleed" cx="35%" cy="45%" r="60%">
+      <stop offset="0%" stop-color="#141418" stop-opacity="0.96"/>
+      <stop offset="55%" stop-color="#2c2d33" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#6b6c72" stop-opacity="0.28"/>
+    </radialGradient>
+    <clipPath id="cardClip4">
+      <rect x="0" y="0" width="580" height="310" rx="18" ry="18"/>
+    </clipPath>
+    <clipPath id="zoomClip">
+      <rect x="302" y="106" width="66" height="66"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip4)">
+    <rect x="0" y="0" width="580" height="310" fill="#f5f1e6" filter="url(#grain4)"/>
+    <rect x="9" y="9" width="562" height="292" rx="13" fill="none" stroke="#c7a55b" stroke-width="2.2"/>
+    <rect x="15" y="15" width="550" height="280" rx="9" fill="none" stroke="#d5ba7b" stroke-width="1.1"/>
+
+    <text x="290" y="64" text-anchor="middle"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="28" font-weight="700" fill="#18181b">Rag Paper &amp; Wash</text>
+
+    <!-- Layered watercolor blooms -->
+    <g filter="url(#watercolor)" style="mix-blend-mode:multiply">
+      <path d="M 46,158 C 48,108 112,92 152,112 C 194,102 218,142 198,186 C 178,228 114,254 84,228 C 44,218 42,188 46,158 Z" fill="url(#washYellow)"/>
+      <path d="M 158,184 C 166,148 214,144 242,174 C 266,204 252,256 212,262 C 172,266 148,224 158,184 Z" fill="url(#washOchre)"/>
+      <circle cx="228" cy="122" r="7" fill="#e9c158" fill-opacity="0.72"/>
+    </g>
+
+    <!-- Zoom callout square & connector -->
+    <rect x="230" y="160" width="32" height="32" fill="none" stroke="#222226" stroke-width="1.5"/>
+    <line x1="262" y1="160" x2="302" y2="128" stroke="#222226" stroke-width="1.4"/>
+
+    <!-- Zoomed detail box -->
+    <g clip-path="url(#zoomClip)">
+      <rect x="302" y="106" width="66" height="66" fill="#faf7ef"/>
+      <path d="M 294,118 C 322,126 338,144 352,176 L 294,176 Z" fill="url(#washOchre)" filter="url(#watercolor)"/>
+    </g>
+    <rect x="302" y="106" width="66" height="66" fill="none" stroke="#222226" stroke-width="1.6"/>
+
+    <!-- Callout arc 1 -->
+    <path d="M 352,134 Q 368,118 390,118" fill="none" stroke="#222226" stroke-width="1.5"/>
+    <circle cx="352" cy="134" r="3" fill="#222226"/>
+
+    <!-- Ink bleed swatch -->
+    <g filter="url(#watercolor)">
+      <path d="M 304,234 C 304,212 324,200 342,212 C 362,208 370,236 358,254 C 344,268 310,262 304,234 Z" fill="url(#inkBleed)"/>
+    </g>
+    <!-- Callout arc 2 -->
+    <path d="M 356,236 Q 372,226 390,226" fill="none" stroke="#222226" stroke-width="1.5"/>
+    <circle cx="356" cy="236" r="3" fill="#222226"/>
+
+    <!-- Descriptions -->
+    <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="500" fill="#222226">
+      <text x="398" y="122">Rough-edged</text>
+      <text x="398" y="143">translucent yellow</text>
+      <text x="398" y="164">watercolor</text>
+
+      <text x="398" y="230">Ink bleed</text>
+      <text x="398" y="251">behavior</text>
+    </g>
+  </g>
+</svg>

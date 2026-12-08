@@ -1,66 +1,126 @@
-# InkFlow
+<div align="center">
 
-**Stroke-by-stroke hand-drawn whiteboard & sketchbook animation engine for MathJax, organic chemistry, and technical explainers.**
+<img src="assets/hero-banner.svg" alt="InkFlow — Stroke-by-stroke hand-drawn MathJax, chemistry &amp; whiteboard engine" width="100%"/>
 
-InkFlow renders warm, tactile fountain-pen-on-rag-paper 1080p animations where every equation, chemical structure, curved electron-pushing arrow, highlight, and margin note is drawn sequentially by an animated nib—backed by an incremental Cairo baking pipeline built for fast long-form renders.
+<br/><br/>
 
-## Why InkFlow?
+<p align="center">
+  <img src="https://img.shields.io/badge/v0.1.0-f5f1e6?style=for-the-badge&labelColor=f5f1e6&color=f5f1e6" alt="v0.1.0" height="26"/>
+  <img src="https://img.shields.io/badge/Python-3.10+-2b2f36?style=for-the-badge&logo=python&logoColor=f5f1e6" alt="Python 3.10+" height="26"/>
+  <img src="https://img.shields.io/badge/License-MIT-a9343a?style=for-the-badge" alt="MIT License" height="26"/>
+  <img src="https://img.shields.io/badge/Zero_Ghost_Ink-d6a644?style=for-the-badge&labelColor=d6a644" alt="Zero Ghost Ink" height="26"/>
+  <img src="https://img.shields.io/badge/Cairo-Incremental_Baking-2ea043?style=for-the-badge" alt="Incremental Cairo" height="26"/>
+</p>
 
-Tools like Manim excel at 3D linear algebra and geometric vector morphs, but struggle when you want the clarity and warmth of a real notebook teaching session:
+</div>
 
-- **Handwritten MathJax & Chemistry Parser**: Native stroke-by-stroke rendering for subscripts (`CH_3`), superscripts (`OH^-`, `\delta^+`), fractions (`\frac{a}{b}`), Greek letters, equilibrium arrows (`\xrightleftharpoons[below]{above}`), vertical single/double chemical bonds (`\upbond{H}`, `\updouble{O}`), inline color spans, boxed rules, and named anchors (`\anchor{id}{...}`) for curved electron-pushing arrows.
-- **Strict Single-Pen Sequential Scheduling**: `schedule_sequential` guarantees `t1[i] <= t0[i+1]` across every item in a scene—zero ghost ink appearing in mid-air.
-- **Incremental Canvas Baking**: `IncrementalWhiteboardScene` bakes completed strokes once onto a persistent Cairo surface and only rasterizes the single active stroke per frame, keeping 10-minute 1080p 30fps renders fast.
-- **Tactile Paper & Tool Rendering**: Procedural warm rag-paper grain (`#F4F1E8`) with optional notebook ruling, variable-pressure calligraphic ink strokes, multiply-blended rough-edged chisel highlighters, and traced watercolor art separation (`TracedWatercolorArt`).
+<br/>
 
-## Quickstart
+<table width="100%">
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/card-mathjax.svg" alt="MathJax &amp; Chem" width="100%"/>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/card-timeline.svg" alt="Single-Pen Timeline" width="100%"/>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/card-baking.svg" alt="Incremental Baking" width="100%"/>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/card-paper.svg" alt="Rag Paper &amp; Wash" width="100%"/>
+    </td>
+  </tr>
+</table>
 
-```bash
-pip install -e .
-```
+<br/>
 
-### Minimal Scene Example
+## Code → Living Paper
+
+<table>
+  <tr>
+    <td width="50%" valign="middle">
 
 ```python
 from inkflow import (
     INK, CRIMSON, ROYAL, HL_YELLOW,
     create_notebook_paper_surface,
     build_mathjax_strokes,
-    measure_mathjax_width,
+    curved_arrow_strokes,
     schedule_sequential,
     IncrementalWhiteboardScene,
 )
 
-_, paper_buf = create_notebook_paper_surface(1920, 1080, ruled=True)
+_, paper = create_notebook_paper_surface(960, 540, ruled=True)
 
-eq_strokes, eq_w, anchors = build_mathjax_strokes(
-    r"CH_3-C\updouble{O}-H \xrightarrow[\Delta]{dil.\,NaOH} CH_3-CH=CH-CHO",
-    x=180, y=360, size=38, color=INK,
+eq, w, anchors = build_mathjax_strokes(
+    r"\anchor{base}{OH^-} + \anchor{ah}{H}-CH_2-C\updouble{O}-H"
+    r" \xrightleftharpoons{H_2O} \boxed{CH_2^--CHO}",
+    x=120, y=260, size=30, color=INK,
+)
+arrow = curved_arrow_strokes(
+    (anchors["base"][0], anchors["base"][3] - 10),
+    (anchors["ah"][0], anchors["ah"][3] - 10),
+    bend=-0.45, color=CRIMSON,
 )
 
 items = schedule_sequential([
-    ("hl", (175, 382, eq_w + 16, 48, HL_YELLOW, 7), 1.0),
-    ("strokes", eq_strokes, 4.0),
+    ("hl", (114, 279, w + 14, 42, HL_YELLOW, 5), 0.9),
+    ("strokes", eq, 4.2),
+    ("strokes", arrow, 1.0),
 ])
 
-scene = IncrementalWhiteboardScene(paper_buf, items)
-frame_bgra, is_drawing = scene.render_frame(0.5)
+scene = IncrementalWhiteboardScene(paper, items, W=960, H=540)
+frame_bgra, is_drawing = scene.render_frame(0.65)
 ```
 
-See `examples/aldol_mechanism.py` for a full runnable scene preview script.
+  </td>
+    <td width="50%" align="center" valign="middle">
+      <img src="assets/demo-aldol.svg" alt="Live InkFlow Aldol Condensation render" width="100%"/>
+      <br/>
+      <sub><i>Rendered directly by <code>InkFlow</code> (<code>IncrementalWhiteboardScene</code>)</i></sub>
+    </td>
+  </tr>
+</table>
 
-## Running Tests
+<br/>
+
+## Quickstart
 
 ```bash
+git clone https://github.com/REX-codebase/inkflow.git
+cd inkflow
+pip install -e ".[dev]"
+```
+
+Run the included organic chemistry preview script or the test suite:
+
+```bash
+python examples/aldol_mechanism.py
 pytest
 ```
 
+## Why InkFlow?
+
+| Capability | Details |
+| :--- | :--- |
+| **Handwritten MathJax & Chem** | Native single-stroke rendering for subscripts (`CH_3`), superscripts (`OH^-`, `\delta^+`), fractions (`\frac{a}{b}`), Greek letters, equilibrium arrows (`\xrightleftharpoons`), vertical bonds (`\updouble{O}`), boxed formulas, and named `\anchor{id}{...}` hooks for curved electron-pushing arrows. |
+| **Strict Single-Pen Continuity** | `schedule_sequential` guarantees `t1[i] <= t0[i+1]` across every item—zero ghost ink appearing in mid-air. |
+| **Incremental Cairo Baking** | `IncrementalWhiteboardScene` bakes completed strokes once onto a persistent Cairo surface and only rasterizes the active stroke per frame, keeping 10-minute 1080p renders fast. |
+| **Tactile Rag-Paper & Nib Tools** | Procedural warm rag-paper grain (`#F4F1E8`) with notebook ruling, variable-pressure calligraphic brush strokes, multiply-blended chisel highlighters, and `TracedWatercolorArt` contour separation. |
+
+<br/>
+
 ## Roadmap
 
-- [ ] **v0.2 — Declarative Script DSL**: Write Markdown + LaTeX beat scripts instead of Python scene code.
-- [ ] **v0.3 — Universal Stroke Fonts & Auto-Layout**: Hershey/single-line vector font pipeline (including Devanagari/Unicode) and collision-free layout/camera panning.
-- [ ] **v0.4 — Native Rust Core**: Port the incremental rasterizer to Rust (`tiny-skia` / `wgpu`) for a zero-dependency, near-instant CLI binary.
+<div align="center">
+  <img src="assets/roadmap.svg" alt="InkFlow Roadmap: v0.1 Engine -> v0.2 Markdown DSL -> v0.3 Stroke Fonts -> v0.4 Rust Core" width="100%"/>
+</div>
 
-## License
+<br/>
 
-MIT
+<div align="center">
+  <sub>Built by <a href="https://github.com/REX-codebase">Agrim Sharma (REX-codebase)</a> · MIT License</sub>
+</div>

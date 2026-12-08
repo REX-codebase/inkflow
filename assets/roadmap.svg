@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 200" width="1200" height="200">
+  <defs>
+    <filter id="grainR" x="0%" y="0%" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.7" numOctaves="3" seed="12" result="n"/>
+      <feColorMatrix type="matrix" values="0 0 0 0 0.45  0 0 0 0 0.40  0 0 0 0 0.30  0 0 0 0.04 0" in="n" result="cn"/>
+      <feComposite operator="over" in="cn" in2="SourceGraphic"/>
+    </filter>
+    <clipPath id="roadClip">
+      <rect x="0" y="0" width="1200" height="200" rx="16" ry="16"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#roadClip)">
+    <rect x="0" y="0" width="1200" height="200" fill="#f5f1e6" filter="url(#grainR)"/>
+    <rect x="8" y="8" width="1184" height="184" rx="12" fill="none" stroke="#c8bfa9" stroke-width="1.6"/>
+
+    <!-- Timeline Track: Solid ink left -> Dashed ink right -->
+    <line x1="60" y1="112" x2="600" y2="112" stroke="#18181b" stroke-width="2.6" stroke-linecap="round"/>
+    <line x1="600" y1="112" x2="1136" y2="112" stroke="#45423a" stroke-width="2.2" stroke-dasharray="8,7" stroke-linecap="round"/>
+    <polyline points="1124,104 1138,112 1124,120" fill="none" stroke="#45423a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Arrows between labels -->
+    <g stroke="#222226" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <line x1="296" y1="76" x2="342" y2="76"/>
+      <polyline points="334,70 342,76 334,82"/>
+      <line x1="588" y1="76" x2="634" y2="76"/>
+      <polyline points="626,70 634,76 626,82"/>
+      <line x1="868" y1="76" x2="914" y2="76"/>
+      <polyline points="906,70 914,76 906,82"/>
+    </g>
+
+    <!-- Milestone Nodes -->
+    <circle cx="176" cy="112" r="7.5" fill="#18181b"/>
+    <circle cx="464" cy="112" r="7.5" fill="#18181b"/>
+    <circle cx="748" cy="112" r="7.5" fill="#f5f1e6" stroke="#222226" stroke-width="2.6"/>
+    <circle cx="1024" cy="112" r="7.5" fill="#f5f1e6" stroke="#222226" stroke-width="2.6"/>
+
+    <!-- Milestone Titles -->
+    <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#18181b" text-anchor="middle">
+      <text x="176" y="83">v0.1 Engine (Core)</text>
+      <text x="464" y="83">v0.2 Markdown DSL</text>
+      <text x="748" y="83">v0.3 Stroke Fonts</text>
+      <text x="1024" y="83">v0.4 Rust Core</text>
+    </g>
+
+    <!-- Milestone Status Subtitles -->
+    <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="500" text-anchor="middle">
+      <text x="176" y="148" fill="#2e2b25">stable</text>
+      <text x="464" y="148" fill="#2e2b25">active</text>
+      <text x="748" y="148" fill="#706a5e">planned</text>
+      <text x="1024" y="148" fill="#706a5e">future</text>
+    </g>
+  </g>
+</svg>

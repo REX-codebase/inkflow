@@ -45,7 +45,7 @@ def main():
     arrow = curved_arrow_strokes(
         (anchors["base"][0], anchors["base"][3] - 12),
         (anchors["ah"][0], anchors["ah"][3] - 12),
-        bend=0.35,
+        bend=-0.45,
         color=CRIMSON,
     )
 

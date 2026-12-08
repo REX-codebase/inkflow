@@ -1,0 +1,211 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540">
+  <defs>
+    <!-- Subtle rag-paper grain -->
+    <filter id="paperGrain" x="0%" y="0%" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.65" numOctaves="3" seed="7" result="noise"/>
+      <feColorMatrix type="matrix" values="0 0 0 0 0.45  0 0 0 0 0.40  0 0 0 0 0.32  0 0 0 0.045 0" in="noise" result="coloredNoise"/>
+      <feComposite operator="over" in="coloredNoise" in2="SourceGraphic"/>
+    </filter>
+
+    <!-- Organic rough highlighter edge -->
+    <filter id="roughBrush" x="-5%" y="-15%" width="110%" height="130%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.035 0.14" numOctaves="3" seed="11" result="turb"/>
+      <feDisplacementMap in="SourceGraphic" in2="turb" scale="5.5" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+
+    <!-- Soft drop shadow for fountain pen -->
+    <filter id="penShadow" x="-15%" y="-15%" width="140%" height="140%">
+      <feDropShadow dx="10" dy="16" stdDeviation="7" flood-color="#1b1812" flood-opacity="0.22"/>
+    </filter>
+
+    <!-- Open notebook center crease lighting -->
+    <linearGradient id="pageSpread" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f2eee2"/>
+      <stop offset="44%" stop-color="#f6f3ea"/>
+      <stop offset="49.2%" stop-color="#e3dccb"/>
+      <stop offset="50%" stop-color="#d5ccb8"/>
+      <stop offset="50.8%" stop-color="#ece6d8"/>
+      <stop offset="56%" stop-color="#f7f4ec"/>
+      <stop offset="100%" stop-color="#f1ede1"/>
+    </linearGradient>
+
+    <!-- Subtle top/bottom vignette -->
+    <linearGradient id="edgeVignette" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.035"/>
+      <stop offset="8%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="92%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.045"/>
+    </linearGradient>
+
+    <!-- Gold nib gradient -->
+    <linearGradient id="goldNib" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f6df96"/>
+      <stop offset="35%" stop-color="#d8ac48"/>
+      <stop offset="70%" stop-color="#b58325"/>
+      <stop offset="100%" stop-color="#7c5613"/>
+    </linearGradient>
+
+    <!-- Ebony pen barrel gradient -->
+    <linearGradient id="ebonyBarrel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3c3c42"/>
+      <stop offset="28%" stop-color="#1c1c20"/>
+      <stop offset="65%" stop-color="#121215"/>
+      <stop offset="100%" stop-color="#2c2c32"/>
+    </linearGradient>
+
+    <!-- Gold collar ring -->
+    <linearGradient id="goldRing" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fae6a4"/>
+      <stop offset="50%" stop-color="#cf9e36"/>
+      <stop offset="100%" stop-color="#7c5512"/>
+    </linearGradient>
+
+    <clipPath id="notebookClip">
+      <rect x="0" y="0" width="1200" height="540" rx="22" ry="22"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#notebookClip)">
+    <!-- Rag paper spread base -->
+    <rect x="0" y="0" width="1200" height="540" fill="url(#pageSpread)" filter="url(#paperGrain)"/>
+    <rect x="0" y="0" width="1200" height="540" fill="url(#edgeVignette)"/>
+
+    <!-- Horizontal ruled notebook lines (slightly dipped toward center spine) -->
+    <g stroke="#5b769e" stroke-opacity="0.16" stroke-width="1.15" fill="none">
+      <path d="M 0 72 Q 300 71 600 74 Q 900 71 1200 72"/>
+      <path d="M 0 112 Q 300 111 600 114 Q 900 111 1200 112"/>
+      <path d="M 0 152 Q 300 151 600 154 Q 900 151 1200 152"/>
+      <path d="M 0 192 Q 300 191 600 194 Q 900 191 1200 192"/>
+      <path d="M 0 232 Q 300 231 600 234 Q 900 231 1200 232"/>
+      <path d="M 0 272 Q 300 271 600 274 Q 900 271 1200 272"/>
+      <path d="M 0 312 Q 300 311 600 314 Q 900 311 1200 312"/>
+      <path d="M 0 352 Q 300 351 600 354 Q 900 351 1200 352"/>
+      <path d="M 0 392 Q 300 391 600 394 Q 900 391 1200 392"/>
+      <path d="M 0 432 Q 300 431 600 434 Q 900 431 1200 432"/>
+      <path d="M 0 472 Q 300 471 600 474 Q 900 471 1200 472"/>
+      <path d="M 0 512 Q 300 511 600 514 Q 900 511 1200 512"/>
+    </g>
+
+    <!-- Double crimson left margin lines -->
+    <line x1="88" y1="0" x2="88" y2="540" stroke="#c73838" stroke-opacity="0.30" stroke-width="1.4"/>
+    <line x1="94" y1="0" x2="94" y2="540" stroke="#c73838" stroke-opacity="0.18" stroke-width="1.0"/>
+
+    <!-- Subtle center spine stitch line -->
+    <line x1="600" y1="0" x2="600" y2="540" stroke="#7d7360" stroke-opacity="0.22" stroke-width="1.2"/>
+
+    <!-- Organic rough-edged yellow chisel highlighter sweeps behind tagline -->
+    <g filter="url(#roughBrush)" style="mix-blend-mode:multiply">
+      <rect x="292" y="302" width="618" height="36" rx="6" fill="#f7dc5c" fill-opacity="0.72"/>
+      <rect x="366" y="344" width="470" height="36" rx="6" fill="#f7dc5c" fill-opacity="0.68"/>
+    </g>
+
+    <!-- Main InkFlow Calligraphic Title -->
+    <text x="588" y="256" text-anchor="middle"
+          font-family="Georgia, 'Times New Roman', serif"
+          font-size="146" font-weight="700" letter-spacing="3"
+          fill="#18181b">InkFlow</text>
+
+    <!-- Delicate ink splatter micro-dots around lettering -->
+    <g fill="#18181b" fill-opacity="0.75">
+      <circle cx="294" cy="148" r="1.8"/>
+      <circle cx="305" cy="164" r="1.1"/>
+      <circle cx="288" cy="242" r="2.2"/>
+      <circle cx="282" cy="252" r="1.0"/>
+      <circle cx="886" cy="245" r="1.8"/>
+      <circle cx="899" cy="236" r="1.2"/>
+      <circle cx="894" cy="260" r="1.4"/>
+    </g>
+
+    <!-- Subtitle over highlighter -->
+    <text x="600" y="328" text-anchor="middle"
+          font-family="Georgia, 'Times New Roman', serif"
+          font-size="27" font-style="italic" fill="#17171a">
+      Stroke-by-stroke hand-drawn MathJax,
+    </text>
+    <text x="600" y="370" text-anchor="middle"
+          font-family="Georgia, 'Times New Roman', serif"
+          font-size="27" font-style="italic" fill="#17171a">
+      chemistry &amp; whiteboard engine
+    </text>
+
+    <!-- Left Margin: Organic Chemistry Benzene + Carbonyl + Crimson Curved Arrows -->
+    <g transform="translate(58, 326)" stroke="#1d1d22" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <!-- Benzene ring -->
+      <polygon points="44,44 74,61 74,95 44,112 14,95 14,61"/>
+      <line x1="21" y1="65" x2="21" y2="91" stroke-width="1.9"/>
+      <line x1="44" y1="52" x2="67" y2="65" stroke-width="1.9"/>
+      <line x1="44" y1="104" x2="67" y2="91" stroke-width="1.9"/>
+      <!-- H at top -->
+      <line x1="44" y1="44" x2="44" y2="21"/>
+      <text x="44" y="16" text-anchor="middle" font-family="Georgia, serif" font-size="20" fill="#1d1d22" stroke="none">H</text>
+      <!-- Acyl / carbonyl chain -->
+      <polyline points="74,61 104,44 134,61 154,49"/>
+      <!-- C=O double bond -->
+      <line x1="101" y1="44" x2="101" y2="21"/>
+      <line x1="107" y1="44" x2="107" y2="21"/>
+      <text x="104" y="16" text-anchor="middle" font-family="Georgia, serif" font-size="20" fill="#1d1d22" stroke="none">O</text>
+      <!-- H groups -->
+      <text x="164" y="53" text-anchor="middle" font-family="Georgia, serif" font-size="20" fill="#1d1d22" stroke="none">H</text>
+      <line x1="134" y1="61" x2="134" y2="82"/>
+      <text x="134" y="101" text-anchor="middle" font-family="Georgia, serif" font-size="20" fill="#1d1d22" stroke="none">H</text>
+      <!-- Crimson curved electron-pushing arrows -->
+      <path d="M 55,13 Q 74,18 66,43" stroke="#b92626" stroke-width="2.1"/>
+      <polyline points="61,35 66,44 73,37" stroke="#b92626" stroke-width="2.1"/>
+      <path d="M 124,78 Q 104,76 104,54" stroke="#b92626" stroke-width="2.1"/>
+      <polyline points="99,61 104,53 110,61" stroke="#b92626" stroke-width="2.1"/>
+    </g>
+
+    <!-- Right Margin: Handwritten Gaussian Integral -->
+    <g transform="translate(950, 342)" fill="#18181b" font-family="Georgia, 'Times New Roman', serif">
+      <text x="0" y="64" font-size="68" font-style="italic">∫</text>
+      <text x="26" y="18" font-size="19">∞</text>
+      <text x="16" y="76" font-size="19">0</text>
+      <text x="44" y="48" font-size="31" font-style="italic">e</text>
+      <text x="60" y="34" font-size="18" font-style="italic">−x²</text>
+      <text x="90" y="48" font-size="29" font-style="italic">dx =</text>
+      <!-- Fraction sqrt(pi)/2 -->
+      <text x="172" y="31" text-anchor="middle" font-size="25" font-style="italic">√π</text>
+      <line x1="150" y1="40" x2="195" y2="40" stroke="#18181b" stroke-width="2.0"/>
+      <text x="172" y="67" text-anchor="middle" font-size="25">2</text>
+    </g>
+
+    <!-- Bottom-left metadata caption -->
+    <text x="118" y="492" font-family="Georgia, 'Times New Roman', serif" font-size="19" font-style="italic" fill="#3a362e">
+      v0.1.0 // REX-codebase
+    </text>
+
+    <!-- Bottom-right hand-drawn double oval pill -->
+    <g transform="translate(810, 458)">
+      <path d="M 28,28 C 28,6 322,4 322,26 C 322,48 26,50 28,28 Z" fill="none" stroke="#222226" stroke-width="1.8"/>
+      <path d="M 32,26 C 34,8 318,7 318,27 C 318,45 30,47 32,26 Z" fill="none" stroke="#222226" stroke-width="1.1" stroke-opacity="0.7"/>
+      <text x="175" y="32" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-size="19" font-style="italic" fill="#1d1d22">
+        1080p • 30fps • Incremental Cairo
+      </text>
+    </g>
+
+    <!-- Angled Ebony & Gold Fountain Pen finishing the "w" -->
+    <g transform="translate(888, 222) rotate(-42)" filter="url(#penShadow)">
+      <!-- Gold Nib -->
+      <path d="M 0,0 C 26,-9 56,-22 104,-21 L 118,0 L 104,21 C 56,22 26,9 0,0 Z"
+            fill="url(#goldNib)" stroke="#231c0e" stroke-width="1.6"/>
+      <!-- Nib slit & breather hole -->
+      <line x1="3" y1="0" x2="58" y2="0" stroke="#1e180d" stroke-width="1.6"/>
+      <circle cx="62" cy="0" r="3.4" fill="#1e180d"/>
+      <!-- Subtle scrollwork engraving lines on nib -->
+      <path d="M 70,-9 Q 84,-13 96,-8" fill="none" stroke="#6c4d14" stroke-width="1.1" stroke-opacity="0.7"/>
+      <path d="M 70,9 Q 84,13 96,8" fill="none" stroke="#6c4d14" stroke-width="1.1" stroke-opacity="0.7"/>
+      <!-- Gold collar ring -->
+      <rect x="108" y="-23" width="12" height="46" rx="3" fill="url(#goldRing)" stroke="#231c0e" stroke-width="1.3"/>
+      <!-- Ebony grip & barrel -->
+      <path d="M 120,-21 L 340,-30 L 340,30 L 120,21 Z" fill="url(#ebonyBarrel)" stroke="#121215" stroke-width="1.4"/>
+      <!-- Specular highlight strip along barrel -->
+      <path d="M 126,-13 L 334,-19 L 334,-12 L 126,-7 Z" fill="#ffffff" fill-opacity="0.18"/>
+      <!-- Secondary gold trim bands -->
+      <rect x="224" y="-26" width="8" height="52" fill="url(#goldRing)"/>
+      <rect x="237" y="-26.5" width="3.5" height="53" fill="url(#goldRing)"/>
+    </g>
+
+    <!-- Crisp subtle border around notebook spread -->
+    <rect x="1" y="1" width="1198" height="538" rx="21" ry="21" fill="none" stroke="#cfc6b0" stroke-width="2"/>
+  </g>
+</svg>
