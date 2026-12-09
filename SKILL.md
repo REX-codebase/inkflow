@@ -21,7 +21,8 @@ python3 -c "import inkflow; print(inkflow.__version__)" 2>/dev/null || \
 ```
 
 Confirm required runtime tools depending on output format:
-- **GIF / PNG**: `pycairo`, `numpy`, `opencv-python-headless`, `Pillow` (installed automatically with `inkflow`).
+- **Fast Native C11 Renderer (`v0.4.0+`)**: Auto-compiles `inkflow_core.c` on first import (`5,000+ fps @ 1080p`) when `gcc`, `clang`, `cc`, or MSVC `cl` is available; falls back automatically to PyCairo (`backend="cairo"`) if no C compiler is present.
+- **GIF / PNG**: `numpy`, `Pillow`, `pycairo`, `opencv-python-headless` (installed automatically with `inkflow`).
 - **MP4 / Audio Muxing**: `ffmpeg` on `PATH` (check with `which ffmpeg`).
 
 ---

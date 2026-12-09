@@ -4,15 +4,15 @@
 
 <br/>
 
-<sub>Every animation in this README is rendered frame-by-frame by InkFlow's own Python/Cairo engine — zero hand-authored SVG tricks. Regenerate the hero above with <code>python examples/hero_showcase.py</code>.</sub>
+<sub>Every animation in this README is rendered frame-by-frame by InkFlow's own engine — zero hand-authored SVG tricks. Regenerate the hero above with <code>python examples/hero_showcase.py</code>.</sub>
 
 </div>
 
 <br/>
 
-**InkFlow** is a stroke-by-stroke hand-drawn whiteboard, MathJax, and organic chemistry animation engine built in Python on top of Cairo and NumPy.
+**InkFlow** is a stroke-by-stroke hand-drawn whiteboard, MathJax, and organic chemistry animation engine with a **built-in standalone C11 Tile+SDF native renderer** (`5,000+ fps @ 1080p`) and automatic PyCairo fallback.
 
-Standard LaTeX-to-SVG tools give you glyph *outlines*—great for static slides, awful for handwriting animation. InkFlow ships a single-stroke vector font (mixed-case, digits, Greek, calculus, and chemistry symbols), a lightweight recursive-descent MathJax/chemistry layout parser, a strictly sequential single-pen scheduler, and an incremental Cairo baker that renders 1080p frames at **500+ fps** in pure Python.
+Standard LaTeX-to-SVG tools give you glyph *outlines*—great for static slides, awful for handwriting animation. InkFlow ships a single-stroke vector font (mixed-case, digits, Greek, calculus, and chemistry symbols), a lightweight recursive-descent MathJax/chemistry layout parser, a strictly sequential single-pen scheduler, and a self-compiling zero-dependency C11 software rasterizer (`inkflow_core.c`) that builds automatically on first import when a C compiler is present—rendering 1080p frames at **5,000+ fps** (~9× faster than PyCairo) with sub-pixel parity.
 
 ---
 
@@ -31,13 +31,13 @@ Use `\anchor{id}{...}` inside an equation to capture exact pixel bounding boxes,
 ```python
 from inkflow import (
     INK, CRIMSON, ROYAL, TEAL, HL_YELLOW, HL_GREEN,
-    create_notebook_paper_surface, build_mathjax_strokes,
+    create_notebook_paper_native, build_mathjax_strokes,
     curved_arrow_strokes, lone_pair_strokes,
     hand_underline_strokes, schedule_sequential,
     IncrementalWhiteboardScene,
 )
 
-_, paper = create_notebook_paper_surface(800, 450, ruled=True)
+paper = create_notebook_paper_native(800, 450, ruled=True)
 
 eq, eq_w, anchors = build_mathjax_strokes(
     r"\anchor{base}{OH^-} + \anchor{ah}{H}-CH_2-C\updouble{O}-H"
@@ -45,11 +45,11 @@ eq, eq_w, anchors = build_mathjax_strokes(
     x=118, y=206, size=26, color=INK,
 )
 lp = lone_pair_strokes(
-    anchors["base"][0] - 8, anchors["base"][3] - 6, color=CRIMSON
+    anchors["base"].cx - 8, anchors["base"].top - 6, color=CRIMSON
 )
 arrow = curved_arrow_strokes(
-    (anchors["base"][0], anchors["base"][3] - 10),
-    (anchors["ah"][0], anchors["ah"][3] - 10),
+    (anchors["base"].cx, anchors["base"].top - 10),
+    (anchors["ah"].cx, anchors["ah"].top - 10),
     bend=-0.45, color=CRIMSON,
 )
 
@@ -82,12 +82,12 @@ Combine fractions (`\frac`), integrals (`\int_{0}^{\infty}`), Greek symbols, and
 ```python
 from inkflow import (
     INK, CRIMSON, PURPLE, TEAL, HL_BLUE, HL_PINK,
-    create_notebook_paper_surface, build_mathjax_strokes,
+    create_notebook_paper_native, build_mathjax_strokes,
     curved_arrow_strokes, hand_polygon_ring_strokes,
     schedule_sequential, IncrementalWhiteboardScene,
 )
 
-_, paper = create_notebook_paper_surface(800, 450, ruled=True)
+paper = create_notebook_paper_native(800, 450, ruled=True)
 
 eq1, w1, _ = build_mathjax_strokes(
     r"\Delta E \cdot \Delta t \ge \frac{h}{4\pi}",
@@ -123,34 +123,46 @@ scene.render_gif("assets/demo-calculus-rings.gif", fps=16, duration_s=4.6)
 
 ---
 
-## How It Works Under the Hood
+## Native C11 Tile+SDF Renderer (`v0.4.0`)
 
 ```text
 MathJax / Text / Geometry
         │
         ▼
   inkflow.mathjax & glyphs   ──► Catmull-Rom splines + deterministic hand wobble
-        │                        + exact shared-metric width measurement
+        │                        + PackedStrokeBatch (flat SoA float32/uint32 buffers)
         ▼
   schedule_sequential()      ──► Guarantees t1[i] <= t0[i+1] <= t_end (zero ghost ink)
         │
         ▼
-  IncrementalWhiteboardScene ──► Completed items baked once onto persistent Cairo surface;
-        │                        per-frame memcpy + active stroke + shaded nib overlay
+  inkflow_core.c (C11)       ──► 64x64 dirty-tile restorer (<100 KB/frame vs 8.3 MB/frame)
+        │                        + Analytic tapered-capsule SDF w/ max-coverage union (zero joint beads)
+        │                        + Multiply-blended chisel highlighter + row-span pre-baked nib blitter
         ▼
-  BGRA NumPy frames  │  .render_gif()  │  .render_mp4() (direct ffmpeg pipe)
+  BGRA NumPy frames  │  .render_png()  │  .render_gif()  │  .render_mp4() (direct ffmpeg pipe)
 ```
 
-### Measured 1080p Performance
+`IncrementalWhiteboardScene(..., backend="auto")` automatically compiles `src/inkflow/_native/inkflow_core.c` on first import (`gcc`, `clang`, `cc`, or MSVC `cl`) and falls back cleanly to PyCairo (`backend="cairo"`) if no compiler is installed.
 
-Run `python examples/benchmark.py` yourself to reproduce:
+### Benchmarks, Proofs & Verification
 
-| Stage | Resolution | Measured Time |
-| :--- | :--- | :--- |
-| Procedural rag-paper + notebook ruling | 1920 × 1080 | **360 ms** (one-time) |
-| 300 frames of incremental Cairo baking | 1920 × 1080 | **0.55 s** (**1.84 ms/frame · ~542 fps**) |
+Run `python examples/verify_native_proof.py` or `python examples/benchmark.py` to reproduce every number below:
 
-Seeking backwards (`render_frame(1.0)` → `render_frame(0.0)`) automatically resets the baked buffer cleanly, and `render_mp4()` streams raw BGRA frames directly into `ffmpeg` over `stdin` with zero temporary PNG files on disk.
+| Stage (1920 × 1080) | PyCairo Backend | Native C11 (`inkflow_core`) | Speedup |
+| :--- | :--- | :--- | :--- |
+| Rag-paper + scaled notebook ruling | `328–353 ms` | **`17.9–18.9 ms`** | **17–19× faster** |
+| 300-frame animation (`examples/benchmark.py`) | `575–589 fps` (`1.70–1.74 ms/f`) | **`5,278–5,496 fps` (`0.18–0.19 ms/f`)** | **9.2–9.3× faster** |
+
+- **Sub-pixel parity vs. PyCairo**: `mean_abs_diff = 0.072 / 255` at mid-frame (`t=0.55`, active fountain pen nib) and `0.086 / 255` at end-frame (`t=1.0`), `p99 = 1.0`.
+- **Memory safety (C11)**: Compiles cleanly with `-std=c11 -O3 -Wall -Wextra -Werror -Wpedantic` and passes AddressSanitizer + UndefinedBehaviorSanitizer (`-fsanitize=address,undefined`) with zero leaks, UB, or out-of-bounds accesses.
+- **Bit-exact backwards seek**: Seeking `render_frame(0.95)` → `render_frame(0.55)` produces a bit-for-bit identical frame to a fresh `render_frame(0.55)`.
+- **Fresh-clone auto-build**: Verified from a clean `git clone` with zero precompiled binaries — first import compiles `libinkflow_core.so` (`28 KB`) automatically and passes `10/10` unit tests.
+
+<div align="center">
+  <img src="docs/native-parity-proof.png" alt="Native C11 Tile+SDF 1080p mid-frame proof with fountain pen nib, highlighter, chemistry, and physics" width="92%"/>
+  <br/>
+  <sub>Rendered directly by <code>NativeWhiteboardScene</code> via <code>python examples/verify_native_proof.py</code> (mid-frame <code>t=0.55</code>, <code>mean_abs_diff = 0.072/255</code> vs. PyCairo).</sub>
+</div>
 
 ---
 
@@ -163,7 +175,7 @@ Seeking backwards (`render_frame(1.0)` → `render_frame(0.0)`) automatically re
 | Vertical chemical bonds | `C\updouble{O}`, `C\downbond{H}` | Attaches cleanly above/below previous atom with zero x-advance |
 | Reaction & equilibrium arrows | `\xrightarrow[\Delta]{dil.\,NaOH}`, `\xrightleftharpoons{H_2O}` | Auto-stretches to fit labels above and below |
 | Inline colors & boxes | `\color{royal}{...}`, `\boxed{CH_2^--CHO}` | `ink`, `crimson`, `royal`, `teal`, `gold`, `orange`, `sepia`, `purple` |
-| Named anchors | `\anchor{base}{OH^-}` | Returns `(cx, cy, x0, y0, x1, y1)` for curved arrows & lone pairs |
+| Named anchors | `\anchor{base}{OH^-}` | Returns `Anchor(cx, cy, left, top, right, bottom)` for curved arrows & lone pairs |
 | Roots & multi-line | `\sqrt{a^2 + b^2}`, `a = 1 \\ b = 2` | Auto-sized radical overbar, smart `\boxed{\frac{a}{b}}` vertical bounds |
 | Symbols & Greek | `\alpha`, `\beta`, `\delta`, `\Delta`, `\theta`, `\lambda`, `\mu`, `\pi`, `\sigma`, `\phi`, `\omega`, `\Omega`, `\sum`, `\prod`, `\partial`, `\nabla`, `\pm`, `\neq`, `\int`, `\infty`, `\_`, `\{`, `\}` | Single-stroke native glyphs |
 
@@ -173,19 +185,22 @@ Seeking backwards (`render_frame(1.0)` → `render_frame(0.0)`) automatically re
 
 ```text
 src/inkflow/
-├── palette.py     # Ink & multiply-blended highlighter color constants
-├── geometry.py    # Catmull-Rom splines, wobble, arrows, rings, boxes, lone pairs
-├── glyphs.py      # Single-stroke vector font + build_handwriting_strokes()
-├── mathjax.py     # Recursive-descent MathJax/chemistry parser & exact measurer
-├── surface.py     # Rag paper, chisel highlighter, calligraphic brush, nibs, TracedWatercolorArt
-├── scene.py       # schedule_sequential() + IncrementalWhiteboardScene (frame/GIF/MP4/audio/pan)
-├── cli.py         # `inkflow render` & `inkflow benchmark` CLI
-└── sketch_core.py # Backwards-compatible re-export shim
+├── _native/
+│   └── inkflow_core.c # Zero-dep C11 SDF capsule, 64x64 dirty-tile restorer, highlighter, nib blitter & paper shader
+├── native_backend.py  # Auto-compiler, PackedStrokeBatch (SoA), nib sprite cache, NativeWhiteboardScene
+├── palette.py         # Ink & multiply-blended highlighter color constants
+├── geometry.py        # Catmull-Rom splines, wobble, arrows, rings, boxes, lone pairs
+├── glyphs.py          # Single-stroke vector font + build_handwriting_strokes()
+├── mathjax.py         # Recursive-descent MathJax/chemistry parser & exact measurer
+├── surface.py         # PyCairo rag paper, chisel highlighter, calligraphic brush, nibs, TracedWatercolorArt
+├── scene.py           # schedule_sequential() + IncrementalWhiteboardScene (auto native/cairo, frame/GIF/MP4/audio/pan)
+├── cli.py             # `inkflow render` & `inkflow benchmark` CLI
+└── sketch_core.py     # Backwards-compatible re-export shim
 ```
 
 ---
 
-## Quickstart
+## Quickstart, Demos & Tests
 
 ```bash
 git clone https://github.com/REX-codebase/inkflow.git
@@ -200,14 +215,20 @@ inkflow render '\boxed{\frac{\partial \phi}{\partial t} = \nabla^2 \phi}' -o wav
 inkflow benchmark
 ```
 
-Or run the included Python demos and test suite:
+Run the full verification suite, benchmarks, proofs, and live Python demos:
 
 ```bash
+# Unit tests (10/10 covering MathJax, anchors, geometry, TracedWatercolorArt, CLI, native parity & backwards seek)
+python -m unittest discover -s tests -v
+
+# Reproducible Cairo vs. Native C11 benchmark + pixel-parity + backwards-seek proof
+python examples/verify_native_proof.py
+python examples/benchmark.py
+
+# Regenerate all README animated demos
 python examples/hero_showcase.py
 python examples/aldol_mechanism.py
 python examples/calculus_and_rings.py
-python examples/benchmark.py
-python -m unittest discover -s tests -v
 ```
 
 ---
@@ -216,19 +237,12 @@ python -m unittest discover -s tests -v
 
 | Audience | Document | What's Inside |
 | :--- | :--- | :--- |
-| **Humans** | [`docs/HUMAN_GUIDE.md`](docs/HUMAN_GUIDE.md) | Single-stroke mental model, step-by-step tutorials, anchors, scrollable narrated MP4s, and Cairo baking internals |
+| **Humans** | [`docs/HUMAN_GUIDE.md`](docs/HUMAN_GUIDE.md) | Single-stroke mental model, step-by-step tutorials, anchors, scrollable narrated MP4s, and baking internals |
+| **Renderer Internals** | [`docs/FAST_RENDERER_SPEC.md`](docs/FAST_RENDERER_SPEC.md) | Architecture spec for the C11 Tile+SDF rasterizer, 64×64 dirty-bitmask layout, and nib sprite cache |
 | **AI Agent Skill** | [`SKILL.md`](SKILL.md) | Installable director-grade skill: 4-phase storyboard workflow, audio-first sync, zero-collision layout, and mandatory visual QA |
 | **AI Agents** | [`AGENTS.md`](AGENTS.md) | Root operational contract, verification commands, and non-negotiable invariants |
 | **AI Agents** | [`docs/AGENT_PLAYBOOK.md`](docs/AGENT_PLAYBOOK.md) | Exact API signatures, supported vs. unsupported LaTeX table, deterministic layout formulas, and copy-paste blueprints |
 | **LLMs / Indexers** | [`llms.txt`](llms.txt) | Machine-readable repository index |
-
----
-
-## What's Next
-
-- **Expanded MathJax parser**: matrices, alignment environments (`&`), and arbitrary-index roots (`\sqrt[n]{x}`).
-- **Declarative scene script (YAML/Markdown DSL)**: author multi-beat explainer videos synced to voiceover timestamps without boilerplate Python.
-- **Custom single-stroke fonts**: load Hershey / SVG single-line fonts alongside the built-in editorial nib font.
 
 ---
 
