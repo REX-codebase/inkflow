@@ -33,7 +33,7 @@ from inkflow import (
     measure_mathjax_bbox,
     origami_popup_basis_items,
     polyhedron_items,
-    schedule_sequential,
+    schedule_by_speed,
     vellum_slice_items,
     wedge_dash_molecule_items,
 )
@@ -44,7 +44,7 @@ def smoothstep(edge0: float, edge1: float, x: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
 
-def build_showcase_scene(W: int = 1920, H: int = 2160) -> IncrementalWhiteboardScene:
+def build_showcase_scene(W: int = 1920, H: int = 2160):
     paper = create_notebook_paper_native(W, H, ruled=True, seed=42)
 
     # --- PAGE 1 (y: 0 .. 1080) ---
@@ -131,35 +131,36 @@ def build_showcase_scene(W: int = 1920, H: int = 2160) -> IncrementalWhiteboardS
         + [("strokes", cap_2c, 0.45)]
     )
 
-    sched = schedule_sequential(page1_items, t_start=0.01, t_end=0.47, gap=0.002) + schedule_sequential(
-        page2_items, t_start=0.53, t_end=0.97, gap=0.002
-    )
-    return IncrementalWhiteboardScene(paper, sched, W=W, H=H, viewport_h=1080, backend="native")
+    s1, d1 = schedule_by_speed(page1_items, glyph_px_per_sec=1200.0, poly_sec=0.14, gap_sec=0.04, t_start=0.01, t_end=0.48)
+    s2, d2 = schedule_by_speed(page2_items, glyph_px_per_sec=1200.0, poly_sec=0.14, gap_sec=0.04, t_start=0.53, t_end=0.97)
+    total_s = max(16.0, min(28.0, (d1 + d2) * 0.5))
+    return IncrementalWhiteboardScene(paper, s1 + s2, W=W, H=H, viewport_h=1080, backend="native"), total_s
 
 
 def main() -> None:
     out_mp4 = Path("/working_dir/c_612736c257c16caa/artifacts/file_generation/ttl=63d/output/inkflow_paper3d_showcase.mp4")
     t0 = time.perf_counter()
-    scene = build_showcase_scene()
+    scene, total_s = build_showcase_scene()
 
     # Smooth camera glide from Page 1 (y=0) to Page 2 (y=1080) between t=0.47 and t=0.53
-    offset_fn = lambda t: 1080.0 * smoothstep(0.47, 0.53, t)
+    offset_fn = lambda t: 1080.0 * smoothstep(0.48, 0.53, t)
 
     # Save visual QA keyframes first
-    scene.render_png("/tmp/paper3d_qa_page1.png", norm_t=0.47, offset_y=0.0)
+    scene.render_png("/tmp/paper3d_qa_page1.png", norm_t=0.48, offset_y=0.0)
     scene.render_png("/tmp/paper3d_qa_page2.png", norm_t=1.0, offset_y=1080.0)
 
     # Render full 1080p 30fps MP4 (12s draw + 1.5s hold)
     scene.render_mp4(
         out_mp4,
         fps=30,
-        duration_s=12.0,
+        duration_s=total_s,
+        speed=1.0,
         hold_end_s=1.5,
         crf=19,
         offset_y_fn=offset_fn,
     )
     dt = time.perf_counter() - t0
-    print(f"Rendered {out_mp4} ({out_mp4.stat().st_size / 1024:.1f} KB) in {dt:.2f} s using backend={scene.backend}")
+    print(f"Duration={total_s:.1f}s | Rendered {out_mp4} ({out_mp4.stat().st_size / 1024:.1f} KB) in {dt:.2f} s using backend={scene.backend}")
 
 
 if __name__ == "__main__":

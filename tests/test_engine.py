@@ -322,5 +322,25 @@ class TestInkFlowEngine(unittest.TestCase):
         f_end, _ = sc_all.render_frame(1.0)
         self.assertFalse(np.array_equal(paper_nat, f_end))
 
+
+    def test_schedule_by_speed_and_render_speed_control(self):
+        from inkflow import schedule_by_speed, create_notebook_paper_native
+
+        short_s, _, _ = build_mathjax_strokes(r"a = b", x=40, y=60, size=24)
+        long_s, _, _ = build_mathjax_strokes(r"a^2 + b^2 + c^2 + d^2 = e^2", x=40, y=120, size=24)
+
+        sched_slow, dur_slow = schedule_by_speed([("strokes", short_s), ("strokes", long_s)], glyph_px_per_sec=200.0)
+        sched_fast, dur_fast = schedule_by_speed([("strokes", short_s), ("strokes", long_s)], glyph_px_per_sec=600.0)
+        self.assertGreater(dur_slow, dur_fast * 2.0)
+        # Longer equation must receive a strictly larger time span than shorter equation
+        span_short = sched_slow[0][3] - sched_slow[0][2]
+        span_long = sched_slow[1][3] - sched_slow[1][2]
+        self.assertGreater(span_long, span_short * 2.0)
+
+        paper = create_notebook_paper_native(320, 180, ruled=False)
+        scene = IncrementalWhiteboardScene(paper, sched_fast, W=320, H=180, backend="native")
+        with self.assertRaises(ValueError):
+            scene.render_gif("/tmp/bad.gif", speed=0.0)
+
 if __name__ == "__main__":
     unittest.main()

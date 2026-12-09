@@ -278,6 +278,7 @@ def polyhedron_items(
     w_base: float = 2.6,
     hatch: bool = True,
     cast_shadow: bool = True,
+    opaque_faces: bool = True,
     light_dir: Vec3 = (-0.55, 0.65, 0.52),
     seed: int = 1,
 ) -> List[SceneItemSpec]:
@@ -330,7 +331,17 @@ def polyhedron_items(
         if len(sh_pts) >= 3:
             items.append(("poly", {"pts": sh_pts, "mode": "multiply", "color": shadow_color, "alpha": 0.22}, 0.35))
 
-    # 2. Translucent multiply watercolor washes on visible faces
+    # 2. Opaque rag-paper occlusion mask on visible front faces (prevents turntable/background bleed-through)
+    if opaque_faces:
+        occ_polys = [
+            {"pts": [(proj[idx][0], proj[idx][1]) for idx in f], "mode": "paper_copy", "alpha": 1.0}
+            for fi, f in enumerate(faces)
+            if face_vis[fi]
+        ]
+        if occ_polys:
+            items.append(("poly", occ_polys, 0.15))
+
+    # 3. Translucent multiply watercolor washes on visible faces
     if wash_color is not None:
         wash_polys = []
         for fi, f in enumerate(faces):
@@ -537,17 +548,21 @@ def wedge_dash_molecule_items(
     """Compile a 3D molecule with solid wedges, tapered dashes, and paper-halo crossing gaps."""
     proj = [cam.project(*pos) for pos, _ in atoms]
 
-    # Sort bonds back-to-front by z_mid
+    rot = [cam.rotate(*pos) for pos, _ in atoms]
+
+    # Sort bonds back-to-front by z_mid; classify wedge/dash by true 3D Z-angle (dz / len3d)
     bond_records = []
     for bi, (a, b) in enumerate(bonds):
         pa, pb = proj[a], proj[b]
+        ra, rb = rot[a], rot[b]
+        len3d = max(1e-4, math.sqrt((rb[0] - ra[0]) ** 2 + (rb[1] - ra[1]) ** 2 + (rb[2] - ra[2]) ** 2))
         z_mid = 0.5 * (pa[2] + pb[2])
-        dz = pb[2] - pa[2]
-        bond_records.append((z_mid, dz, bi, a, b, (pa[0], pa[1]), (pb[0], pb[1])))
+        dz_frac = (rb[2] - ra[2]) / len3d
+        bond_records.append((z_mid, dz_frac, bi, a, b, (pa[0], pa[1]), (pb[0], pb[1])))
     bond_records.sort(key=lambda r: r[0])
 
     items: List[SceneItemSpec] = []
-    for idx, (z_mid, dz, bi, a, b, p0, p1) in enumerate(bond_records):
+    for idx, (z_mid, dz_frac, bi, a, b, p0, p1) in enumerate(bond_records):
         wz = cam.depth_width(z_mid, w_base)
         # Emit automatic rag-paper crossing halo knockout under mid/foreground bonds
         if idx > 0:
@@ -555,7 +570,7 @@ def wedge_dash_molecule_items(
             if ko["pts"]:
                 items.append(("poly", ko, 0.04))
 
-        if dz > 0.18:
+        if dz_frac > 0.42:
             # Solid ink triangle wedge coming toward viewer
             dx, dy = p1[0] - p0[0], p1[1] - p0[1]
             dist = max(1.0, math.hypot(dx, dy))
@@ -563,7 +578,7 @@ def wedge_dash_molecule_items(
             half_tip = wz * 1.9
             wedge = [p0, (p1[0] + nx * half_tip, p1[1] + ny * half_tip), (p1[0] - nx * half_tip, p1[1] - ny * half_tip)]
             items.append(("poly", {"pts": wedge, "mode": "alpha_over", "color": ink_color, "alpha": 0.94}, 0.14))
-        elif dz < -0.18:
+        elif dz_frac < -0.42:
             # Tapered receding hash dashes
             dx, dy = p1[0] - p0[0], p1[1] - p0[1]
             dist = max(1.0, math.hypot(dx, dy))
@@ -584,16 +599,20 @@ def wedge_dash_molecule_items(
             col = accent_color if atoms[b][1] == "H" else ink_color
             items.append(("strokes", hand_line_stroke(p0, p1, color=col, width=wz, seed=seed + bi * 7), 0.15))
 
-    # Draw depth-scaled hand-sketched atom circles (back-to-front)
+    # Draw depth-scaled hand-sketched atom circles with paper-copy inner knockout (back-to-front)
     atom_order = sorted(range(len(atoms)), key=lambda i: proj[i][2])
+    atom_polys: List[Dict[str, Any]] = []
     atom_strokes: List[Dict[str, Any]] = []
     for ai in atom_order:
         pu, pv, pz = proj[ai]
         elem = atoms[ai][1]
         rad = (7.5 if elem == "C" else 5.2) * max(0.7, min(1.3, 1.0 + 0.25 * (pz / max(1e-4, cam.z_range))))
-        pts = [(pu + rad * math.cos(2 * math.pi * k / 18), pv + rad * math.sin(2 * math.pi * k / 18)) for k in range(19)]
+        pts = [(pu + rad * math.cos(2 * math.pi * k / 18), pv + rad * math.sin(2 * math.pi * k / 18)) for k in range(18)]
+        atom_polys.append({"pts": pts, "mode": "paper_copy", "alpha": 1.0})
         col = ink_color if elem == "C" else accent_color
-        atom_strokes.append({"pts": add_hand_wobble(pts, amp=0.3, seed=seed + ai * 29), "color": col, "width": 1.9})
+        atom_strokes.append({"pts": add_hand_wobble(pts + [pts[0]], amp=0.3, seed=seed + ai * 29), "color": col, "width": 1.9})
+    if atom_polys:
+        items.append(("poly", atom_polys, 0.12))
     if atom_strokes:
         items.append(("strokes", atom_strokes, 0.7))
 

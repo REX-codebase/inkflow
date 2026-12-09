@@ -783,6 +783,7 @@ class NativeWhiteboardScene:
         hold_end_s: float = 1.2,
         colors: int = 128,
         offset_y_fn: Optional[Callable[[float], float]] = None,
+        speed: float = 1.0,
     ) -> Path:
         """Render the full animated whiteboard sequence directly to an optimized looping GIF."""
         from PIL import Image
@@ -790,7 +791,9 @@ class NativeWhiteboardScene:
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         self.reset()
-        n_frames = max(2, int(round(fps * duration_s)))
+        if speed <= 0.0:
+            raise ValueError(f"speed must be > 0, got {speed}")
+        n_frames = max(2, int(round(fps * (duration_s / speed))))
         frame_ms = int(round(1000 / fps))
         pil_frames = []
         durations = []
@@ -827,13 +830,16 @@ class NativeWhiteboardScene:
         crf: int = 18,
         audio_path: Optional[Union[str, Path]] = None,
         offset_y_fn: Optional[Callable[[float], float]] = None,
+        speed: float = 1.0,
     ) -> Path:
         """Stream frames directly to ffmpeg to encode an H.264 MP4 (optionally muxing an audio track)."""
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         self.reset()
         out_h = self.viewport_h if self.viewport_h is not None else self.H
-        n_draw = max(2, int(round(fps * duration_s)))
+        if speed <= 0.0:
+            raise ValueError(f"speed must be > 0, got {speed}")
+        n_draw = max(2, int(round(fps * (duration_s / speed))))
         n_hold = max(0, int(round(fps * hold_end_s)))
 
         cmd = [

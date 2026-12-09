@@ -55,6 +55,7 @@ from .native_backend import (
 )
 from .scene import (
     schedule_sequential,
+    schedule_by_speed,
     IncrementalWhiteboardScene,
 )
 from .paper3d import (
@@ -103,6 +104,7 @@ __all__ = [
     "build_handwriting_strokes",
     "build_mathjax_strokes",
     "schedule_sequential",
+    "schedule_by_speed",
     "curved_arrow_strokes",
     "lone_pair_strokes",
     "hand_box_strokes",

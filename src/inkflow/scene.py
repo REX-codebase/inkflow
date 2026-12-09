@@ -10,6 +10,7 @@ import cairo
 import cv2
 import numpy as np
 
+from .geometry import stroke_length
 from .native_backend import NativeWhiteboardScene, native_available
 from .surface import (
     TracedWatercolorArt,
@@ -45,6 +46,62 @@ def schedule_sequential(
         out.append((kind, payload, cur, end_t))
         cur = end_t + (eff_gap if idx < n - 1 else 0.0)
     return out
+
+
+def _strokes_total_px(strokes: Sequence[Any]) -> float:
+    total = 0.0
+    for s in strokes:
+        pts = s["pts"] if isinstance(s, dict) else s
+        if len(pts) >= 2:
+            total += max(1.0, stroke_length(pts))
+    return total
+
+
+def schedule_by_speed(
+    items: Sequence[Tuple[Any, ...]],
+    glyph_px_per_sec: float = 380.0,
+    hl_px_per_sec: float = 800.0,
+    poly_sec: float = 0.18,
+    art_sec: float = 3.5,
+    gap_sec: float = 0.06,
+    t_start: float = 0.01,
+    t_end: float = 0.96,
+) -> Tuple[List[ScheduledItem], float]:
+    """Schedule items by true physical pen speed (pixels/sec) so glyphs never rush.
+
+    Accepts 2-tuples ``(kind, payload)`` or 3-tuples ``(kind, payload, _)`` and
+    returns ``(scheduled_items, recommended_duration_s)``. Lower ``glyph_px_per_sec``
+    (e.g. 220) gives slow, deliberate calligraphy; higher values (e.g. 700) give a
+    brisk speed-sketch.
+    """
+    if glyph_px_per_sec <= 0.0 or hl_px_per_sec <= 0.0:
+        raise ValueError("glyph_px_per_sec and hl_px_per_sec must be > 0")
+    if not items:
+        return ([], 0.0)
+
+    durations: List[Tuple[str, Any, float]] = []
+    for entry in items:
+        kind, payload = entry[0], entry[1]
+        if kind == "strokes":
+            px = _strokes_total_px(payload)
+            dur = max(0.08, px / glyph_px_per_sec)
+        elif kind == "hl":
+            w = float(payload[2]) if len(payload) >= 3 else 200.0
+            dur = max(0.15, w / hl_px_per_sec)
+        elif kind == "poly":
+            dur = max(0.04, poly_sec)
+        elif kind == "art":
+            dur = max(0.5, art_sec)
+        else:
+            dur = 0.25
+        durations.append((kind, payload, dur))
+
+    total_draw_s = sum(d for _, _, d in durations) + gap_sec * max(0, len(durations) - 1)
+    span_frac = max(1e-4, t_end - t_start)
+    total_s = total_draw_s / span_frac
+    gap_norm = (gap_sec / total_s) if total_s > 1e-6 else 0.0
+    sched = schedule_sequential(durations, t_start=t_start, t_end=t_end, gap=gap_norm)
+    return (sched, total_s)
 
 
 class IncrementalWhiteboardScene:
@@ -253,6 +310,7 @@ class IncrementalWhiteboardScene:
         hold_end_s: float = 1.2,
         colors: int = 128,
         offset_y_fn: Optional[Callable[[float], float]] = None,
+        speed: float = 1.0,
     ) -> Path:
         """Render the full animated whiteboard sequence directly to an optimized looping GIF."""
         if self._native is not None:
@@ -263,13 +321,16 @@ class IncrementalWhiteboardScene:
                 hold_end_s=hold_end_s,
                 colors=colors,
                 offset_y_fn=offset_y_fn,
+                speed=speed,
             )
         from PIL import Image
 
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         self.reset()
-        n_frames = max(2, int(round(fps * duration_s)))
+        if speed <= 0.0:
+            raise ValueError(f"speed must be > 0, got {speed}")
+        n_frames = max(2, int(round(fps * (duration_s / speed))))
         frame_ms = int(round(1000 / fps))
         pil_frames = []
         durations = []
@@ -306,6 +367,7 @@ class IncrementalWhiteboardScene:
         crf: int = 18,
         audio_path: Optional[Union[str, Path]] = None,
         offset_y_fn: Optional[Callable[[float], float]] = None,
+        speed: float = 1.0,
     ) -> Path:
         """Stream frames directly to ffmpeg to encode an H.264 MP4 (optionally muxing an audio track)."""
         if self._native is not None:
@@ -317,12 +379,15 @@ class IncrementalWhiteboardScene:
                 crf=crf,
                 audio_path=audio_path,
                 offset_y_fn=offset_y_fn,
+                speed=speed,
             )
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         self.reset()
         out_h = self.viewport_h if self.viewport_h is not None else self.H
-        n_draw = max(2, int(round(fps * duration_s)))
+        if speed <= 0.0:
+            raise ValueError(f"speed must be > 0, got {speed}")
+        n_draw = max(2, int(round(fps * (duration_s / speed))))
         n_hold = max(0, int(round(fps * hold_end_s)))
 
         cmd = [
