@@ -1,7 +1,13 @@
 """Single-pen sequential scheduler and incremental Cairo baked-canvas scene renderer."""
 
+from __future__ import annotations
+
 import subprocess
+from pathlib import Path
+from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+
 import cairo
+import cv2
 import numpy as np
 
 from .surface import (
@@ -12,20 +18,26 @@ from .surface import (
     draw_organic_highlighter_progressive,
 )
 
+ScheduledItem = Tuple[str, Any, float, float]
 
-def schedule_sequential(items, t_start=0.01, t_end=0.96, gap=0.004):
+
+def schedule_sequential(
+    items: Sequence[Tuple[str, Any, float]],
+    t_start: float = 0.01,
+    t_end: float = 0.96,
+    gap: float = 0.004,
+) -> List[ScheduledItem]:
     """Strictly non-overlapping single-pen scheduler: ``t1[i] <= t0[i+1]`` and ``t1[-1] <= t_end`` ALWAYS."""
     if not items:
         return []
     n = len(items)
     total_span = max(1e-4, t_end - t_start)
-    # Clamp gap so gaps never consume more than 30% of the total timeline or push items past t_end.
     max_total_gap = total_span * 0.30
     eff_gap = min(gap, max_total_gap / max(1, n - 1)) if n > 1 else 0.0
     avail = total_span - eff_gap * max(0, n - 1)
     total_w = sum(max(0.05, w) for _, _, w in items)
     cur = t_start
-    out = []
+    out: List[ScheduledItem] = []
     for idx, (kind, payload, w) in enumerate(items):
         span = avail * (max(0.05, w) / total_w)
         end_t = t_end if idx == n - 1 else cur + span
@@ -39,15 +51,34 @@ class IncrementalWhiteboardScene:
 
     Completed items are baked once onto ``baked_surf`` and memcpy'd per frame; only the
     single active item and nib are rasterized live. Seeking backwards automatically
-    resets the baked state cleanly.
+    resets the baked state cleanly. Optional ``viewport_h`` enables vertical camera
+    panning across a tall scrollable canvas via ``offset_y``.
     """
 
-    def __init__(self, paper_buf, scheduled_items, W=None, H=None):
+    def __init__(
+        self,
+        paper_buf: np.ndarray,
+        scheduled_items: Sequence[ScheduledItem],
+        W: Optional[int] = None,
+        H: Optional[int] = None,
+        viewport_h: Optional[int] = None,
+    ) -> None:
+        if not isinstance(paper_buf, np.ndarray) or paper_buf.ndim != 3 or paper_buf.shape[2] != 4:
+            raise ValueError("paper_buf must be a 3D NumPy array with shape (H, W, 4) in BGRA format")
+        if paper_buf.dtype != np.uint8:
+            raise ValueError(f"paper_buf must have dtype uint8, got {paper_buf.dtype}")
+
         h_buf, w_buf = paper_buf.shape[:2]
         self.W = W if W is not None else w_buf
         self.H = H if H is not None else h_buf
-        self.items = scheduled_items
-        self._paper_origin = paper_buf.copy()
+        if self.W > w_buf or self.H > h_buf:
+            raise ValueError(f"Requested ({self.W}x{self.H}) exceeds paper_buf ({w_buf}x{h_buf})")
+        if viewport_h is not None and (viewport_h <= 0 or viewport_h > self.H):
+            raise ValueError(f"viewport_h must be in (0, {self.H}], got {viewport_h}")
+        self.viewport_h = viewport_h
+
+        self.items = list(scheduled_items)
+        self._paper_origin = np.ascontiguousarray(paper_buf[: self.H, : self.W, :])
         self.baked_buf = np.empty_like(self._paper_origin)
         self.baked_surf = cairo.ImageSurface.create_for_data(
             self.baked_buf, cairo.FORMAT_ARGB32, self.W, self.H, self.W * 4
@@ -60,7 +91,7 @@ class IncrementalWhiteboardScene:
         self.frame_ctx = cairo.Context(self.frame_surf)
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         """Restore the baked canvas to blank paper so the scene can be replayed or sought backwards."""
         np.copyto(self.baked_buf, self._paper_origin)
         self.baked_surf.mark_dirty()
@@ -70,7 +101,7 @@ class IncrementalWhiteboardScene:
             if kind == "art" and isinstance(payload, TracedWatercolorArt):
                 payload.reset()
 
-    def _draw_item(self, ctx, kind, payload, p):
+    def _draw_item(self, ctx: cairo.Context, kind: str, payload: Any, p: float) -> Tuple[Optional[str], Any]:
         if kind == "strokes":
             return ("pen", draw_brush_strokes_progressive(ctx, payload, p))
         if kind == "hl":
@@ -80,8 +111,12 @@ class IncrementalWhiteboardScene:
             return ("pen", payload.draw(ctx, p, view_top=0, view_bot=self.H))
         return (None, None)
 
-    def render_frame(self, norm_t):
-        """Render frame at normalized scene time ``norm_t`` in [0, 1]. Returns ``(frame_bgra, is_drawing)``."""
+    def render_frame(self, norm_t: float, offset_y: float = 0.0) -> Tuple[np.ndarray, bool]:
+        """Render frame at normalized scene time ``norm_t`` in [0, 1].
+
+        When ``viewport_h`` is set on the scene, returns the ``(viewport_h, W, 4)``
+        cropped camera window starting at vertical scroll ``offset_y``.
+        """
         norm_t = max(0.0, min(1.0, float(norm_t)))
         if norm_t < self._last_t:
             self.reset()
@@ -109,12 +144,33 @@ class IncrementalWhiteboardScene:
                         draw_chisel_highlighter_nib(self.frame_ctx, tip[0], tip[1], color=tip[2])
 
         self.frame_surf.flush()
+        if self.viewport_h is not None:
+            y0 = int(round(max(0.0, min(float(self.H - self.viewport_h), offset_y))))
+            return self.frame_buf[y0 : y0 + self.viewport_h, :, :], is_drawing
         return self.frame_buf, is_drawing
 
-    def render_gif(self, out_path, fps=20, duration_s=4.0, hold_end_s=1.2, colors=128):
+    def render_png(self, out_path: Union[str, Path], norm_t: float = 1.0, offset_y: float = 0.0) -> Path:
+        """Render a single frame at ``norm_t`` directly to a PNG file."""
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        bgra, _ = self.render_frame(norm_t, offset_y=offset_y)
+        cv2.imwrite(str(out), bgra[:, :, :3])
+        return out
+
+    def render_gif(
+        self,
+        out_path: Union[str, Path],
+        fps: int = 20,
+        duration_s: float = 4.0,
+        hold_end_s: float = 1.2,
+        colors: int = 128,
+        offset_y_fn: Optional[Callable[[float], float]] = None,
+    ) -> Path:
         """Render the full animated whiteboard sequence directly to an optimized looping GIF."""
         from PIL import Image
 
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
         self.reset()
         n_frames = max(2, int(round(fps * duration_s)))
         frame_ms = int(round(1000 / fps))
@@ -123,7 +179,8 @@ class IncrementalWhiteboardScene:
 
         for i in range(n_frames):
             t = i / (n_frames - 1)
-            bgra, _ = self.render_frame(t)
+            oy = offset_y_fn(t) if offset_y_fn is not None else 0.0
+            bgra, _ = self.render_frame(t, offset_y=oy)
             rgb = bgra[:, :, [2, 1, 0]]
             pil_frames.append(Image.fromarray(rgb, mode="RGB"))
             durations.append(frame_ms)
@@ -131,45 +188,61 @@ class IncrementalWhiteboardScene:
         if hold_end_s > 0:
             durations[-1] = int(round(hold_end_s * 1000))
 
-        # Quantize against the completed final frame palette so ink & highlighter colors stay crisp.
         palette_img = pil_frames[-1].quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
         quantized = [f.quantize(palette=palette_img, dither=Image.Dither.NONE) for f in pil_frames]
         quantized[0].save(
-            str(out_path),
+            str(out),
             save_all=True,
             append_images=quantized[1:],
             duration=durations,
             loop=0,
             optimize=True,
         )
-        return out_path
+        return out
 
-    def render_mp4(self, out_path, fps=30, duration_s=5.0, hold_end_s=1.0, crf=18):
-        """Stream frames directly to ffmpeg to encode an H.264 MP4 without temporary PNG files."""
+    def render_mp4(
+        self,
+        out_path: Union[str, Path],
+        fps: int = 30,
+        duration_s: float = 5.0,
+        hold_end_s: float = 1.0,
+        crf: int = 18,
+        audio_path: Optional[Union[str, Path]] = None,
+        offset_y_fn: Optional[Callable[[float], float]] = None,
+    ) -> Path:
+        """Stream frames directly to ffmpeg to encode an H.264 MP4 (optionally muxing an audio track)."""
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
         self.reset()
+        out_h = self.viewport_h if self.viewport_h is not None else self.H
         n_draw = max(2, int(round(fps * duration_s)))
         n_hold = max(0, int(round(fps * hold_end_s)))
+
         cmd = [
             "ffmpeg",
             "-y",
             "-f", "rawvideo",
             "-vcodec", "rawvideo",
             "-pix_fmt", "bgra",
-            "-s", f"{self.W}x{self.H}",
+            "-s", f"{self.W}x{out_h}",
             "-r", str(fps),
             "-i", "-",
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-crf", str(crf),
-            str(out_path),
         ]
+        if audio_path is not None:
+            cmd.extend(["-i", str(audio_path)])
+        cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)])
+        if audio_path is not None:
+            cmd.extend(["-c:a", "aac", "-shortest"])
+        cmd.append(str(out))
+
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         assert proc.stdin is not None
         last_bytes = b""
         for i in range(n_draw):
             t = i / (n_draw - 1)
-            bgra, _ = self.render_frame(t)
-            last_bytes = bgra.tobytes()
+            oy = offset_y_fn(t) if offset_y_fn is not None else 0.0
+            bgra, _ = self.render_frame(t, offset_y=oy)
+            last_bytes = np.ascontiguousarray(bgra).tobytes()
             proc.stdin.write(last_bytes)
         for _ in range(n_hold):
             proc.stdin.write(last_bytes)
@@ -178,4 +251,4 @@ class IncrementalWhiteboardScene:
         rc = proc.wait()
         if rc != 0:
             raise RuntimeError(f"ffmpeg exited with code {rc}: {stderr}")
-        return out_path
+        return out

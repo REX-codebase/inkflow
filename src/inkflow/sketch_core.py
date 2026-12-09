@@ -36,12 +36,16 @@ from .glyphs import (
     build_handwriting_strokes,
 )
 from .mathjax import (
+    Anchor,
+    BBox,
     _read_braced,
     _read_optional_bracket,
     _read_arg,
     _parse_mathjax,
+    _measure_bbox,
     _measure_nodes,
     build_mathjax_strokes,
+    measure_mathjax_bbox,
     measure_mathjax_width,
 )
 from .surface import (
@@ -73,10 +77,13 @@ __all__ = [
     "HL_GREEN",
     "GLYPHS",
     "LATEX_SYMBOLS",
+    "Anchor",
+    "BBox",
     "catmull_rom_chain",
     "add_hand_wobble",
     "stroke_length",
     "measure_line_width",
+    "measure_mathjax_bbox",
     "measure_mathjax_width",
     "build_handwriting_strokes",
     "build_mathjax_strokes",

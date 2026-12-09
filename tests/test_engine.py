@@ -11,8 +11,11 @@ from inkflow import (
     TEAL,
     HL_YELLOW,
     HL_BLUE,
+    Anchor,
+    BBox,
     build_handwriting_strokes,
     build_mathjax_strokes,
+    measure_mathjax_bbox,
     measure_mathjax_width,
     schedule_sequential,
     curved_arrow_strokes,
@@ -25,6 +28,7 @@ from inkflow import (
     TracedWatercolorArt,
     IncrementalWhiteboardScene,
 )
+from inkflow.cli import main as cli_main
 
 
 class TestInkFlowEngine(unittest.TestCase):
@@ -32,8 +36,10 @@ class TestInkFlowEngine(unittest.TestCase):
         cases = [
             r"\anchor{c1}{CH_3}-C\updouble{O}^{\delta+}-H \xrightarrow[\Delta]{dil.\,NaOH} \frac{1}{2}",
             r"\boxed{CH_2^--CHO}",
-            r"\color{royal}{E = mc^2} + \frac{\alpha + \beta}{\Delta x}",
-            r"\int_{-\infty}^{\infty} e^{-x^2}\,dx = \frac{\pi}{1}",
+            r"\boxed{\frac{\partial \phi}{\partial t} = \nabla^2 \phi}",
+            r"\color{royal}{\sqrt{a^2 + b^2} = c} \pm \theta + \lambda + \mu + \omega + \Omega",
+            r"\sum_{i=1}^{\infty} \frac{1}{i^2} = \frac{\pi^2}{6} \neq 0",
+            r"foo\_bar \{x, y\}",
             r"A \xrightleftharpoons[k_{-1}]{k_1} B",
         ]
         for expr in cases:
@@ -45,7 +51,29 @@ class TestInkFlowEngine(unittest.TestCase):
 
         _, _, anchors = build_mathjax_strokes(cases[0], x=100, y=200, size=32)
         self.assertIn("c1", anchors)
-        self.assertEqual(len(anchors["c1"]), 6)
+        anc = anchors["c1"]
+        self.assertIsInstance(anc, Anchor)
+        self.assertEqual(len(anc), 6)
+        self.assertEqual(anc.top, anc[3])
+        self.assertGreater(anc.width, 0)
+        self.assertGreater(anc.height, 0)
+
+    def test_mathjax_bbox_and_multiline_and_smart_boxed(self):
+        bb_plain = measure_mathjax_bbox(r"x + y", size=30)
+        bb_frac = measure_mathjax_bbox(r"\frac{a}{b}", size=30)
+        bb_boxed_frac = measure_mathjax_bbox(r"\boxed{\frac{a}{b}}", size=30)
+        bb_multi = measure_mathjax_bbox(r"a = 1 \\ b = 2", size=30)
+
+        self.assertIsInstance(bb_frac, BBox)
+        self.assertGreater(bb_frac.height, bb_plain.height)
+        self.assertGreater(bb_boxed_frac.height, bb_frac.height)
+        self.assertLess(bb_boxed_frac.top, bb_frac.top)
+        self.assertGreater(bb_boxed_frac.bottom, bb_frac.bottom)
+        self.assertGreater(bb_multi.height, bb_plain.height * 1.5)
+
+    def test_wide_vertical_bonds_do_not_collide(self):
+        strokes, _, _ = build_mathjax_strokes(r"C\upbond{CH_3}-C\upbond{CH_3}", x=50, y=200, size=28)
+        self.assertGreater(len(strokes), 10)
 
     def test_schedule_sequential_non_overlapping_and_clamped(self):
         items = [
@@ -60,7 +88,6 @@ class TestInkFlowEngine(unittest.TestCase):
         for i in range(len(scheduled) - 1):
             self.assertLessEqual(scheduled[i][3], scheduled[i + 1][2] + 1e-9)
 
-        # Many items with large gap must never overflow t_end
         many = [("strokes", [], 1.0) for _ in range(50)]
         sched_many = schedule_sequential(many, t_start=0.0, t_end=0.96, gap=0.05)
         self.assertLessEqual(sched_many[-1][3], 0.96 + 1e-9)
@@ -82,28 +109,34 @@ class TestInkFlowEngine(unittest.TestCase):
         end_frame, _ = scene.render_frame(1.0)
         self.assertFalse(np.array_equal(paper, end_frame))
 
-    def test_incremental_scene_renders_and_seeks_backwards(self):
-        _, paper = create_notebook_paper_surface(320, 180, ruled=True)
+    def test_incremental_scene_validation_panning_and_backwards_seek(self):
+        with self.assertRaises(ValueError):
+            IncrementalWhiteboardScene(np.zeros((100, 100, 3), dtype=np.uint8), [])
+        with self.assertRaises(ValueError):
+            IncrementalWhiteboardScene(np.zeros((100, 100, 4), dtype=np.float32), [])
+
+        # Tall scrollable canvas with viewport_h
+        _, tall_paper = create_notebook_paper_surface(320, 400, ruled=True)
         strokes, _, _ = build_mathjax_strokes(r"\color{crimson}{E = mc^2}", x=20, y=60, size=24, color=INK)
         scheduled = schedule_sequential([
             ("hl", (16, 72, 160, 30, HL_BLUE, 3), 0.5),
             ("strokes", strokes, 2.0),
         ])
-        scene = IncrementalWhiteboardScene(paper, scheduled)
+        scene = IncrementalWhiteboardScene(tall_paper, scheduled, viewport_h=180)
 
-        mid_frame, drawing = scene.render_frame(0.5)
+        mid_frame, drawing = scene.render_frame(0.5, offset_y=20.0)
         self.assertEqual(mid_frame.shape, (180, 320, 4))
         self.assertTrue(drawing)
 
-        end_frame, done_drawing = scene.render_frame(1.0)
+        end_frame, done_drawing = scene.render_frame(1.0, offset_y=0.0)
         end_copy = end_frame.copy()
         self.assertFalse(done_drawing)
-        self.assertFalse(np.array_equal(paper, end_copy))
+        self.assertFalse(np.array_equal(tall_paper[:180], end_copy))
 
         # Seeking backwards must reset baked surface cleanly
-        zero_frame, z_drawing = scene.render_frame(0.0)
+        zero_frame, z_drawing = scene.render_frame(0.0, offset_y=0.0)
         self.assertFalse(z_drawing)
-        self.assertTrue(np.array_equal(paper, zero_frame))
+        self.assertTrue(np.array_equal(tall_paper[:180], zero_frame))
         self.assertFalse(np.array_equal(zero_frame, end_copy))
 
     def test_geometry_primitives(self):
@@ -121,36 +154,46 @@ class TestInkFlowEngine(unittest.TestCase):
         self.assertEqual(len(verts), 6)
         self.assertEqual(len(ring), 9)
 
-    def test_traced_watercolor_art_and_scene_integration(self):
+    def test_traced_watercolor_art_aspect_ratio_and_tiny_image(self):
         with self.assertRaises(FileNotFoundError):
             TracedWatercolorArt("/nonexistent/path/img.png", 100, 100, size=64)
 
         with tempfile.TemporaryDirectory() as tmp:
-            img_path = os.path.join(tmp, "sketch.png")
-            canvas = np.full((128, 128, 3), 245, dtype=np.uint8)
-            cv2.circle(canvas, (64, 64), 36, (30, 30, 35), 3)
-            cv2.imwrite(img_path, canvas)
+            # Non-square rectangular image (200x100 -> should preserve 2:1 aspect ratio)
+            rect_path = os.path.join(tmp, "rect.png")
+            canvas = np.full((100, 200, 3), 245, dtype=np.uint8)
+            cv2.circle(canvas, (100, 50), 30, (30, 30, 35), 3)
+            cv2.imwrite(rect_path, canvas)
 
-            art = TracedWatercolorArt(img_path, 160, 90, size=100)
+            art = TracedWatercolorArt(rect_path, 160, 90, size=100)
+            self.assertEqual(art.w, 100)
+            self.assertEqual(art.h, 50)
+
+            # Tiny image (< 45px) must not crash
+            tiny_path = os.path.join(tmp, "tiny.png")
+            cv2.imwrite(tiny_path, np.full((24, 24, 3), 240, dtype=np.uint8))
+            tiny_art = TracedWatercolorArt(tiny_path, 50, 50, size=24)
+            self.assertEqual((tiny_art.w, tiny_art.h), (24, 24))
+
             _, paper = create_notebook_paper_surface(320, 180, ruled=False)
             sched = schedule_sequential([("art", art, 1.0)])
             scene = IncrementalWhiteboardScene(paper, sched)
-            f_mid, _ = scene.render_frame(0.5)
+            scene.render_frame(0.5)
             f_end, _ = scene.render_frame(1.0)
             self.assertFalse(np.array_equal(paper, f_end))
             f_back, _ = scene.render_frame(0.0)
             self.assertTrue(np.array_equal(paper, f_back))
 
-    def test_render_gif_export(self):
-        _, paper = create_notebook_paper_surface(320, 180, ruled=True)
-        strokes, _, _ = build_mathjax_strokes(r"\color{teal}{a^2 + b^2 = c^2}", x=24, y=70, size=24, color=TEAL)
-        sched = schedule_sequential([("strokes", strokes, 1.0)])
-        scene = IncrementalWhiteboardScene(paper, sched)
+    def test_cli_render_png_and_gif(self):
         with tempfile.TemporaryDirectory() as tmp:
-            gif_path = os.path.join(tmp, "out.gif")
-            scene.render_gif(gif_path, fps=10, duration_s=0.6, hold_end_s=0.3)
-            self.assertTrue(os.path.exists(gif_path))
-            self.assertGreater(os.path.getsize(gif_path), 1000)
+            png_path = os.path.join(tmp, "eq.png")
+            gif_path = os.path.join(tmp, "eq.gif")
+            rc1 = cli_main(["render", r"\boxed{\sqrt{a^2 + b^2} = c}", "-o", png_path, "--highlight", "--width", "400", "--height", "220"])
+            rc2 = cli_main(["render", r"\theta + \lambda = \pi", "-o", gif_path, "--width", "320", "--height", "180", "--fps", "8", "--duration", "0.5"])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            self.assertTrue(os.path.exists(png_path) and os.path.getsize(png_path) > 1000)
+            self.assertTrue(os.path.exists(gif_path) and os.path.getsize(gif_path) > 1000)
 
 
 if __name__ == "__main__":

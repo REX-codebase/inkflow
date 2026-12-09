@@ -33,7 +33,10 @@ from .glyphs import (
     build_handwriting_strokes,
 )
 from .mathjax import (
+    Anchor,
+    BBox,
     build_mathjax_strokes,
+    measure_mathjax_bbox,
     measure_mathjax_width,
 )
 from .surface import (
@@ -49,7 +52,7 @@ from .scene import (
     IncrementalWhiteboardScene,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "INK",
@@ -67,10 +70,13 @@ __all__ = [
     "HL_GREEN",
     "GLYPHS",
     "LATEX_SYMBOLS",
+    "Anchor",
+    "BBox",
     "catmull_rom_chain",
     "add_hand_wobble",
     "stroke_length",
     "measure_line_width",
+    "measure_mathjax_bbox",
     "measure_mathjax_width",
     "build_handwriting_strokes",
     "build_mathjax_strokes",

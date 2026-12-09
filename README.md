@@ -164,7 +164,8 @@ Seeking backwards (`render_frame(1.0)` → `render_frame(0.0)`) automatically re
 | Reaction & equilibrium arrows | `\xrightarrow[\Delta]{dil.\,NaOH}`, `\xrightleftharpoons{H_2O}` | Auto-stretches to fit labels above and below |
 | Inline colors & boxes | `\color{royal}{...}`, `\boxed{CH_2^--CHO}` | `ink`, `crimson`, `royal`, `teal`, `gold`, `orange`, `sepia`, `purple` |
 | Named anchors | `\anchor{base}{OH^-}` | Returns `(cx, cy, x0, y0, x1, y1)` for curved arrows & lone pairs |
-| Symbols & Greek | `\alpha`, `\beta`, `\delta`, `\Delta`, `\pi`, `\sigma`, `\int`, `\infty`, `\approx`, `\ge`, `\le`, `\Rightarrow`, `\oplus`, `\ominus` | Single-stroke native glyphs |
+| Roots & multi-line | `\sqrt{a^2 + b^2}`, `a = 1 \\ b = 2` | Auto-sized radical overbar, smart `\boxed{\frac{a}{b}}` vertical bounds |
+| Symbols & Greek | `\alpha`, `\beta`, `\delta`, `\Delta`, `\theta`, `\lambda`, `\mu`, `\pi`, `\sigma`, `\phi`, `\omega`, `\Omega`, `\sum`, `\prod`, `\partial`, `\nabla`, `\pm`, `\neq`, `\int`, `\infty`, `\_`, `\{`, `\}` | Single-stroke native glyphs |
 
 ---
 
@@ -177,7 +178,8 @@ src/inkflow/
 ├── glyphs.py      # Single-stroke vector font + build_handwriting_strokes()
 ├── mathjax.py     # Recursive-descent MathJax/chemistry parser & exact measurer
 ├── surface.py     # Rag paper, chisel highlighter, calligraphic brush, nibs, TracedWatercolorArt
-├── scene.py       # schedule_sequential() + IncrementalWhiteboardScene (frame/GIF/MP4)
+├── scene.py       # schedule_sequential() + IncrementalWhiteboardScene (frame/GIF/MP4/audio/pan)
+├── cli.py         # `inkflow render` & `inkflow benchmark` CLI
 └── sketch_core.py # Backwards-compatible re-export shim
 ```
 
@@ -191,7 +193,14 @@ cd inkflow
 pip install -e ".[dev]"
 ```
 
-Run any demo or the test suite:
+Render any equation straight from the terminal:
+
+```bash
+inkflow render '\boxed{\frac{\partial \phi}{\partial t} = \nabla^2 \phi}' -o wave.gif --highlight
+inkflow benchmark
+```
+
+Or run the included Python demos and test suite:
 
 ```bash
 python examples/hero_showcase.py
@@ -205,7 +214,7 @@ python -m unittest discover -s tests -v
 
 ## What's Next
 
-- **Expanded MathJax parser**: `\sqrt{...}`, `\sum`, `\prod`, matrices, and multi-line alignment (`\\`).
+- **Expanded MathJax parser**: matrices, alignment environments (`&`), and arbitrary-index roots (`\sqrt[n]{x}`).
 - **Declarative scene script (YAML/Markdown DSL)**: author multi-beat explainer videos synced to voiceover timestamps without boilerplate Python.
 - **Custom single-stroke fonts**: load Hershey / SVG single-line fonts alongside the built-in editorial nib font.
 

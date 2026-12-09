@@ -1,6 +1,10 @@
 """Cairo surface helpers: rag paper, highlighters, calligraphic brush, nibs, and watercolor tracing."""
 
+from __future__ import annotations
+
 import math
+from typing import Any, List, Optional, Sequence, Tuple, Union
+
 import cairo
 import cv2
 import numpy as np
@@ -8,15 +12,26 @@ import numpy as np
 from .palette import INK, HL_YELLOW
 from .geometry import _hash_noise, stroke_length
 
+Color = Tuple[float, float, float]
+Point = Tuple[float, float]
 
-def create_notebook_paper_surface(W=1920, H=1080, ruled=True, seed=42):
-    """Warm rag-paper grain (#F4F1E8) with editorial vignette and subtle notebook ruling."""
+
+def create_notebook_paper_surface(
+    W: int = 1920,
+    H: int = 1080,
+    ruled: bool = True,
+    seed: int = 42,
+    margin_x: Optional[int] = None,
+    rule_spacing: Optional[int] = None,
+    top_margin: Optional[int] = None,
+) -> Tuple[cairo.ImageSurface, np.ndarray]:
+    """Warm rag-paper grain (#F4F1E8) with editorial vignette and resolution-scaled notebook ruling."""
     rng = np.random.default_rng(seed)
     base = np.zeros((H, W, 4), dtype=np.uint8)
     grain = rng.normal(0.0, 2.2, (H, W, 1))
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    nx = (xx - W * 0.5) / (W * 0.5)
-    ny = (yy - H * 0.5) / (H * 0.5)
+    nx = (xx - W * 0.5) / max(1.0, W * 0.5)
+    ny = (yy - H * 0.5) / max(1.0, H * 0.5)
     vig = 1.0 - 0.055 * np.clip(nx * nx + ny * ny, 0.0, 2.0)
 
     base[:, :, 0] = np.clip((232.0 + grain[:, :, 0]) * vig, 0, 255).astype(np.uint8)
@@ -26,30 +41,48 @@ def create_notebook_paper_surface(W=1920, H=1080, ruled=True, seed=42):
 
     surf = cairo.ImageSurface.create_for_data(base, cairo.FORMAT_ARGB32, W, H, W * 4)
     if ruled:
+        scale = H / 1080.0
+        mx = margin_x if margin_x is not None else max(24, int(round(92 * scale)))
+        step = rule_spacing if rule_spacing is not None else max(18, int(round(52 * scale)))
+        y0 = top_margin if top_margin is not None else max(24, int(round(138 * scale)))
+        bot_pad = max(10, int(round(30 * scale)))
+        m_gap = max(3, int(round(6 * scale)))
+
         ctx = cairo.Context(surf)
         ctx.set_source_rgba(0.35, 0.45, 0.62, 0.075)
-        ctx.set_line_width(1.0)
-        for y in range(138, H - 30, 52):
+        ctx.set_line_width(max(0.8, 1.0 * scale))
+        for y in range(y0, H - bot_pad, step):
             ctx.move_to(0, y)
             ctx.line_to(W, y)
             ctx.stroke()
         ctx.set_source_rgba(0.80, 0.26, 0.26, 0.14)
-        ctx.set_line_width(1.6)
-        ctx.move_to(92, 0)
-        ctx.line_to(92, H)
+        ctx.set_line_width(max(1.0, 1.6 * scale))
+        ctx.move_to(mx, 0)
+        ctx.line_to(mx, H)
         ctx.stroke()
         ctx.set_source_rgba(0.80, 0.26, 0.26, 0.09)
-        ctx.move_to(98, 0)
-        ctx.line_to(98, H)
+        ctx.move_to(mx + m_gap, 0)
+        ctx.line_to(mx + m_gap, H)
         ctx.stroke()
     return surf, base
 
 
-def draw_organic_highlighter_progressive(ctx, x0, y_mid, width, height, progress, color=HL_YELLOW, seed=1):
+def draw_organic_highlighter_progressive(
+    ctx: cairo.Context,
+    x0: float,
+    y_mid: float,
+    width: float,
+    height: float,
+    progress: float,
+    color: Color = HL_YELLOW,
+    seed: int = 1,
+    offset_y: float = 0.0,
+) -> Optional[Tuple[float, float, Color]]:
     """Draw a rough-edged multiply-blended highlighter sweep up to ``progress`` in [0, 1]."""
     p = max(0.0, min(1.0, progress))
     if p <= 0.001:
         return None
+    ym = y_mid - offset_y
     cur_w = width * p
     steps = max(4, int(cur_w / 14))
     top_pts, bot_pts = [], []
@@ -58,8 +91,8 @@ def draw_organic_highlighter_progressive(ctx, x0, y_mid, width, height, progress
         px = x0 + cur_w * frac
         wob_t = _hash_noise(i * 1.7, seed) * 2.0 + math.sin(frac * math.pi * 2.5 + seed) * 1.1
         wob_b = _hash_noise(i * 2.3, seed + 9) * 2.0 - math.sin(frac * math.pi * 2.1 + seed) * 1.1
-        top_pts.append((px, y_mid - height * 0.5 + wob_t))
-        bot_pts.append((px, y_mid + height * 0.5 + wob_b))
+        top_pts.append((px, ym - height * 0.5 + wob_t))
+        bot_pts.append((px, ym + height * 0.5 + wob_b))
 
     ctx.save()
     ctx.set_operator(cairo.OPERATOR_MULTIPLY)
@@ -76,11 +109,11 @@ def draw_organic_highlighter_progressive(ctx, x0, y_mid, width, height, progress
     ctx.restore()
 
     if p < 0.999:
-        return (x0 + cur_w, y_mid, color)
+        return (x0 + cur_w, ym, color)
     return None
 
 
-def draw_chisel_highlighter_nib(ctx, x, y, color=HL_YELLOW):
+def draw_chisel_highlighter_nib(ctx: cairo.Context, x: float, y: float, color: Color = HL_YELLOW) -> None:
     """Render an angled chisel-tip highlighter marker with soft drop shadow."""
     ctx.save()
     ctx.translate(x, y)
@@ -122,20 +155,37 @@ def draw_chisel_highlighter_nib(ctx, x, y, color=HL_YELLOW):
 
 
 class TracedWatercolorArt:
-    """Separates an ink-and-watercolor image into pen-traced ink contours + watercolor wash."""
+    """Separates an ink-and-watercolor image into pen-traced ink contours + watercolor wash.
 
-    def __init__(self, img_path, doc_cx, doc_cy, size=470, crop_watermark_corner=False):
-        self.size = size
-        self.x0 = int(doc_cx - size / 2)
-        self.y0 = int(doc_cy - size / 2)
+    Preserves the input image aspect ratio by scaling its longest side to ``size``.
+    """
+
+    def __init__(
+        self,
+        img_path: Union[str, Any],
+        doc_cx: float,
+        doc_cy: float,
+        size: int = 470,
+        crop_watermark_corner: bool = False,
+    ) -> None:
         raw = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
         if raw is None:
             raise FileNotFoundError(f"Could not read image at {img_path!r}")
         sh, sw = raw.shape[:2]
-        bg_bgr = np.median(raw[10:45, 10:45].reshape(-1, 3), axis=0).astype(np.float32)
+        scale = size / max(1, max(sw, sh))
+        self.w = max(1, int(round(sw * scale)))
+        self.h = max(1, int(round(sh * scale)))
+        self.size = size
+        self.x0 = int(doc_cx - self.w / 2)
+        self.y0 = int(doc_cy - self.h / 2)
+
+        # Sample top-left patch safely regardless of image dimensions
+        py0, py1 = min(sh - 1, int(sh * 0.02)), max(1, min(sh, max(2, int(sh * 0.12))))
+        px0, px1 = min(sw - 1, int(sw * 0.02)), max(1, min(sw, max(2, int(sw * 0.12))))
+        bg_bgr = np.median(raw[py0:py1, px0:px1].reshape(-1, 3), axis=0).astype(np.float32)
         if crop_watermark_corner:
             raw[int(sh * 0.86):, int(sw * 0.86):] = bg_bgr.astype(np.uint8)
-        resized = cv2.resize(raw, (size, size), interpolation=cv2.INTER_AREA).astype(np.float32)
+        resized = cv2.resize(raw, (self.w, self.h), interpolation=cv2.INTER_AREA).astype(np.float32)
         norm = np.clip(resized / np.maximum(bg_bgr, 1.0) * 255.0, 0, 255).astype(np.uint8)
         norm[np.max(255 - norm, axis=2) < 14] = 255
 
@@ -157,8 +207,8 @@ class TracedWatercolorArt:
                 raw_paths.append((stroke_length(pts), pts))
         raw_paths.sort(key=lambda item: -item[0])
 
-        def chain_nearest(pool):
-            res = []
+        def chain_nearest(pool: List[List[Point]]) -> List[List[Point]]:
+            res: List[List[Point]] = []
             if not pool:
                 return res
             pool.sort(key=lambda p: p[0][1] * 0.8 + p[0][0] * 0.4)
@@ -184,25 +234,26 @@ class TracedWatercolorArt:
         self.paths = chain_nearest([p for _, p in raw_paths[:18]]) + chain_nearest([p for _, p in raw_paths[18:]])
         self.total_len = sum(max(1.0, stroke_length(p)) for p in self.paths) + 1e-6
 
-        yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
-        self.wash_order = np.clip((xx * 0.65 + yy * 0.85) / (size * 1.50) + 0.045 * np.sin(yy * 0.06), 0.0, 1.0)
-        self._bgra = np.full((size, size, 4), 255, dtype=np.uint8)
-        self._surf = cairo.ImageSurface.create_for_data(self._bgra, cairo.FORMAT_ARGB32, size, size, size * 4)
+        yy, xx = np.mgrid[0:self.h, 0:self.w].astype(np.float32)
+        denom = max(1.0, self.w * 0.65 + self.h * 0.85)
+        self.wash_order = np.clip((xx * 0.65 + yy * 0.85) / denom + 0.045 * np.sin(yy * 0.06), 0.0, 1.0)
+        self._bgra = np.full((self.h, self.w, 4), 255, dtype=np.uint8)
+        self._surf = cairo.ImageSurface.create_for_data(self._bgra, cairo.FORMAT_ARGB32, self.w, self.h, self.w * 4)
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         """Reset progressive ink reveal state so the artwork can be re-rendered or sought backwards."""
-        self.reveal_mask = np.zeros((self.size, self.size), dtype=np.uint8)
+        self.reveal_mask = np.zeros((self.h, self.w), dtype=np.uint8)
         self.drawn_len = 0.0
         self.cur_path_idx = 0
         self.cur_pt_idx = 0
         self.cur_seg_rem = 0.0
-        self.last_tip = None
+        self.last_tip: Optional[Point] = None
         self.finished_ink = False
-        self._last_key = None
+        self._last_key: Optional[float] = None
         self._last_progress = -1.0
 
-    def _advance_ink_to(self, target_len):
+    def _advance_ink_to(self, target_len: float) -> Optional[Point]:
         budget = target_len - self.drawn_len
         while budget > 0 and self.cur_path_idx < len(self.paths):
             pts = self.paths[self.cur_path_idx]
@@ -237,14 +288,21 @@ class TracedWatercolorArt:
             self.last_tip = (self.x0 + ex, self.y0 + ey)
         return self.last_tip
 
-    def draw(self, ctx, progress, offset_y=0.0, view_top=0, view_bot=1080):
+    def draw(
+        self,
+        ctx: cairo.Context,
+        progress: float,
+        offset_y: float = 0.0,
+        view_top: float = 0,
+        view_bot: float = 1080,
+    ) -> Optional[Tuple[float, float, Color]]:
         if progress < self._last_progress:
             self.reset()
         self._last_progress = progress
         if progress <= 0.0:
             return None
         sy0 = self.y0 - offset_y
-        if sy0 + self.size < view_top - 40 or sy0 > view_bot + 40:
+        if sy0 + self.h < view_top - 40 or sy0 > view_bot + 40:
             if progress >= 0.82 and not self.finished_ink:
                 self.reveal_mask[:, :] = 255
                 self.finished_ink = True
@@ -284,25 +342,60 @@ class TracedWatercolorArt:
         return active_tip
 
 
-def _normalize_stroke(s, default_color=INK, default_width=2.4):
+def _normalize_stroke(s: Any, default_color: Color = INK, default_width: float = 2.4) -> Tuple[Sequence[Point], Color, float]:
     if isinstance(s, dict):
         return s["pts"], s.get("color", default_color), s.get("width", default_width)
     return s, default_color, default_width
 
 
-def draw_brush_strokes_progressive(ctx, strokes, progress, offset_y=0.0):
+def draw_brush_strokes_progressive(
+    ctx: cairo.Context,
+    strokes: Sequence[Any],
+    progress: float,
+    offset_y: float = 0.0,
+) -> Optional[Tuple[float, float, Color]]:
     """Draw calligraphic variable-pressure strokes up to ``progress`` in [0, 1].
 
-    Accepts either stroke dicts ``{"pts", "color", "width"}`` or raw point lists.
+    Clips to the active strokes' tight bounding box and composites via a single
+    opaque Cairo group painted at 0.95 alpha so adjacent round-cap segments never
+    create darker overlap dots at joints while keeping 1080p rendering fast.
     """
     if progress <= 0.0 or not strokes:
         return None
     norm = [_normalize_stroke(s) for s in strokes]
     lengths = [max(1.0, stroke_length(pts)) for pts, _, _ in norm]
     target_len = min(1.0, progress) * sum(lengths)
-    acc, active_tip = 0.0, None
+
+    # Compute tight clip bounds for the strokes we will draw
+    min_x = min_y = 1e9
+    max_x = max_y = -1e9
+    max_w = 2.4
+    acc_b = 0.0
+    for (pts, _, bw), slen in zip(norm, lengths):
+        if acc_b >= target_len:
+            break
+        if len(pts) >= 2:
+            if bw > max_w:
+                max_w = bw
+            for px, py in pts:
+                py_s = py - offset_y
+                if px < min_x: min_x = px
+                if px > max_x: max_x = px
+                if py_s < min_y: min_y = py_s
+                if py_s > max_y: max_y = py_s
+        acc_b += slen
+    if max_x < min_x:
+        return None
+
+    pad = max_w * 2.5 + 4.0
+    ctx.save()
+    ctx.rectangle(min_x - pad, min_y - pad, (max_x - min_x) + 2.0 * pad, (max_y - min_y) + 2.0 * pad)
+    ctx.clip()
+    ctx.push_group()
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
     ctx.set_line_join(cairo.LINE_JOIN_ROUND)
+
+    acc, active_tip = 0.0, None
     for (pts, color, base_width), slen in zip(norm, lengths):
         if acc >= target_len:
             break
@@ -314,6 +407,8 @@ def draw_brush_strokes_progressive(ctx, strokes, progress, offset_y=0.0):
         is_partial = acc + slen > target_len
         cur = 0.0
         tip_x, tip_y = pts[0][0], pts[0][1] - offset_y
+
+        ctx.set_source_rgb(r, g, b)
         for i in range(len(pts) - 1):
             x0, y0 = pts[i][0], pts[i][1] - offset_y
             x1, y1 = pts[i + 1][0], pts[i + 1][1] - offset_y
@@ -331,7 +426,6 @@ def draw_brush_strokes_progressive(ctx, strokes, progress, offset_y=0.0):
                 * (0.68 + 0.42 * (math.sin(min(1.0, max(0.05, t_along)) * math.pi) ** 0.35))
                 * (1.0 + 0.32 * max(0.0, (y1 - y0) / (seg + 1e-5)))
             )
-            ctx.set_source_rgba(r, g, b, 0.95)
             ctx.set_line_width(w)
             ctx.move_to(x0, y0)
             ctx.line_to(x1, y1)
@@ -343,10 +437,14 @@ def draw_brush_strokes_progressive(ctx, strokes, progress, offset_y=0.0):
             active_tip = (tip_x, tip_y, color)
             break
         acc += slen
+
+    ctx.pop_group_to_source()
+    ctx.paint_with_alpha(0.95)
+    ctx.restore()
     return active_tip
 
 
-def draw_fountain_pen_nib(ctx, x, y, color=INK):
+def draw_fountain_pen_nib(ctx: cairo.Context, x: float, y: float, color: Color = INK) -> None:
     """Render a shaded metallic fountain pen nib and colored barrel with drop shadow."""
     ctx.save()
     ctx.translate(x, y)
