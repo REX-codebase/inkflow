@@ -75,7 +75,17 @@ from .paper3d import (
     depth_aperture_items,
 )
 
-__version__ = "0.5.0"
+from .layout import (
+    LayoutBox,
+    NotebookCanvas,
+)
+from .storyboard import (
+    Transition,
+    StoryboardEntry,
+    Storyboard,
+)
+
+__version__ = "0.6.0"
 
 __all__ = [
     "INK",
@@ -136,4 +146,9 @@ __all__ = [
     "vellum_slice_items",
     "origami_popup_basis_items",
     "depth_aperture_items",
+    "LayoutBox",
+    "NotebookCanvas",
+    "Transition",
+    "StoryboardEntry",
+    "Storyboard",
 ]

@@ -78,7 +78,12 @@ def draw_organic_highlighter_progressive(
     seed: int = 1,
     offset_y: float = 0.0,
 ) -> Optional[Tuple[float, float, Color]]:
-    """Draw a rough-edged multiply-blended highlighter sweep up to ``progress`` in [0, 1]."""
+    """Draw a rough-edged multiply-blended highlighter sweep up to ``progress`` in [0, 1].
+
+    Note: ``y_mid`` is the vertical CENTER of the highlighter band (unlike ``y`` in
+    ``build_mathjax_strokes`` / ``build_handwriting_strokes``, which is the cap-top).
+    Use ``bbox.y_mid(y)`` from ``measure_mathjax_bbox()`` or ``NotebookCanvas.math(..., highlight=...)``.
+    """
     p = max(0.0, min(1.0, progress))
     if p <= 0.001:
         return None

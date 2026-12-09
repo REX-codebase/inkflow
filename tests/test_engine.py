@@ -342,5 +342,110 @@ class TestInkFlowEngine(unittest.TestCase):
         with self.assertRaises(ValueError):
             scene.render_gif("/tmp/bad.gif", speed=0.0)
 
+
+    def test_v06_complex_latex_ast_and_exact_bbox_parity(self):
+        cases = [
+            r"\nabla \times \vec{E} = -\frac{\partial \vec{B}}{\partial t}",
+            r"\hat{i} \times \hat{j} = \hat{k}, \quad \bar{x} + \overline{z_1 + z_2}",
+            r"\dot{q} + \ddot{q} = \mathbf{F} \cdot \text{dx}",
+            r"\sqrt[3]{x^2 + 1} + \sqrt[n]{a + b}",
+            r"i \hbar \left( \frac{\partial \psi}{\partial t} \right) = \hat{H} \Psi",
+            r"\left[ \frac{a}{b} \right] + \left\{ x \in S \mid x \notin T \right\} + \left| \frac{1}{2} \right|",
+            r"R(\theta) = \begin{pmatrix} \cos\theta & -\sin\theta \\ \sin\theta & \cos\theta \end{pmatrix}",
+            r"M = \begin{bmatrix} \Gamma & \Lambda & \Phi \\ \gamma & \rho & \tau \end{bmatrix}",
+            r"\forall x \in A \subset B, \exists y : A \cup B \cap C \propto \varepsilon \ll \gg \div",
+        ]
+        for expr in cases:
+            strokes, w_render, _ = build_mathjax_strokes(expr, x=80, y=160, size=30)
+            bb = measure_mathjax_bbox(expr, size=30)
+            self.assertGreater(len(strokes), 4, msg=f"No strokes for {expr}")
+            self.assertLess(abs(w_render - bb.width), 0.01, msg=f"Parity drift for {expr}: {w_render} vs {bb.width}")
+
+        # Tall auto-delimiters must expand vertically around fractions
+        bb_plain = measure_mathjax_bbox(r"x", size=30)
+        bb_delim = measure_mathjax_bbox(r"\left( \frac{a}{b} \right)", size=30)
+        bb_mat = measure_mathjax_bbox(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", size=30)
+        self.assertGreater(bb_delim.height, bb_plain.height * 1.5)
+        self.assertGreater(bb_mat.height, bb_plain.height * 1.8)
+
+    def test_v06_notebook_canvas_layout_columns_autoscale_and_page_break(self):
+        from inkflow import NotebookCanvas, LayoutBox
+
+        nb = NotebookCanvas(width=640, height=360, ruled=True, seed=7)
+        tbox = nb.title("InkFlow v0.6 Auto-Layout", size=34)
+        self.assertIsInstance(tbox, LayoutBox)
+
+        # Ultra-wide equation must auto-downscale so it never clips past max_w
+        wide_eq = nb.math(
+            r"\nabla \times \vec{E} = -\frac{\partial \vec{B}}{\partial t}, \quad \forall x \in S, \quad \sqrt[3]{x^2+y^2+z^2}",
+            size=40,
+            highlight=HL_YELLOW,
+        )
+        self.assertLessEqual(wide_eq.width, nb.max_w + 1.0)
+        self.assertGreaterEqual(wide_eq.left, nb.x_start - 1.0)
+
+        with nb.columns(2, gap=24) as (c1, c2):
+            b1 = c1.text("Left column auto-wraps cleanly inside its slot.", size=18)
+            b2 = c2.math(r"\begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix}", size=24, align="center")
+        self.assertLess(b1.right, b2.left + 5.0)
+        nb.arrow(wide_eq, b2, color=CRIMSON)
+
+        # Page break must expand total_height and produce smoothstep offset_y_fn
+        p2_y = nb.page_break(pan_duration_s=0.4)
+        self.assertGreaterEqual(p2_y, 360.0)
+        self.assertEqual(nb.page_count, 2)
+        nb.title("Page 2", size=30)
+        nb.math(r"E = mc^2", size=28, highlight=HL_BLUE)
+
+        scene, rec_dur, oy_fn = nb.build_scene(glyph_px_per_sec=600.0)
+        self.assertGreater(rec_dur, 0.5)
+        self.assertIsNotNone(oy_fn)
+        assert oy_fn is not None
+        self.assertAlmostEqual(oy_fn(0.0), 0.0, places=3)
+        self.assertGreater(oy_fn(1.0), 300.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p0 = nb.render_png(os.path.join(tmp, "p0.png"), page=0)
+            p1 = nb.render_png(os.path.join(tmp, "p1.png"), page=1)
+            self.assertTrue(p0.exists() and p0.stat().st_size > 1000)
+            self.assertTrue(p1.exists() and p1.stat().st_size > 1000)
+
+    def test_v06_storyboard_multi_scene_transitions_mp4_and_gif(self):
+        from inkflow import NotebookCanvas, Storyboard, Transition, create_notebook_paper_native
+
+        nb1 = NotebookCanvas(width=480, height=270, ruled=True, seed=1)
+        nb1.title("Scene One", size=28)
+        nb1.math(r"\vec{F} = m\ddot{x}", size=26, highlight=HL_YELLOW)
+
+        nb2 = NotebookCanvas(width=480, height=270, ruled=True, seed=2)
+        nb2.title("Scene Two", size=28)
+        nb2.math(r"\left( \frac{\partial \psi}{\partial t} \right)", size=24)
+
+        paper3 = create_notebook_paper_native(480, 270, ruled=False, seed=3)
+        s3_strokes, _, _ = build_mathjax_strokes(r"\boxed{Q.E.D.}", x=140, y=110, size=32, color=ROYAL)
+        sc3 = IncrementalWhiteboardScene(paper3, schedule_sequential([("strokes", s3_strokes, 1.0)]), W=480, H=270)
+
+        story = Storyboard([
+            nb1,
+            Transition.PAPER_SLIDE(duration_s=0.25, direction="left"),
+            nb2,
+            Transition.CROSSFADE(duration_s=0.25),
+            sc3,
+        ], width=480, height=270, fps=12)
+
+        # Explicitly set fast durations for quick unit test
+        story.entries[0].duration_s = 0.4
+        story.entries[0].hold_end_s = 0.1
+        story.entries[1].duration_s = 0.4
+        story.entries[1].hold_end_s = 0.1
+        story.entries[2].duration_s = 0.4
+        story.entries[2].hold_end_s = 0.1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4_out = story.render_mp4(os.path.join(tmp, "story.mp4"), fps=12)
+            gif_out = story.render_gif(os.path.join(tmp, "story.gif"), fps=8)
+            self.assertTrue(mp4_out.exists() and mp4_out.stat().st_size > 2000)
+            self.assertTrue(gif_out.exists() and gif_out.stat().st_size > 2000)
+
 if __name__ == "__main__":
     unittest.main()
