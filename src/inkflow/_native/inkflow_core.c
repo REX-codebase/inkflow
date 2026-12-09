@@ -686,6 +686,159 @@ INKFLOW_API void inkflow_multiply_blit(
     );
 }
 
+
+/* ============================================================================
+ * 7. SCANLINE ANTI-ALIASED POLYGON MASK FILLER (INKFLOW 2.5D PAPER3D KERNEL)
+ *    mode 0 = MODE_PAPER_COPY (copies true rag-paper grain from paper_origin)
+ *    mode 1 = MODE_MULTIPLY   (cast shadows, watercolor washes, aperture shade)
+ *    mode 2 = MODE_ALPHA_OVER (solid ink wedges, translucent vellum, highlights)
+ * ========================================================================== */
+static void sort_floats(float *arr, int32_t n) {
+    for (int32_t i = 1; i < n; ++i) {
+        float key = arr[i];
+        int32_t j = i - 1;
+        while (j >= 0 && arr[j] > key) {
+            arr[j + 1] = arr[j];
+            --j;
+        }
+        arr[j + 1] = key;
+    }
+}
+
+INKFLOW_API void inkflow_fill_polygon_mask(
+    uint8_t *dst_bgra,
+    const uint8_t *paper_origin,
+    int32_t W,
+    int32_t H,
+    const float *poly_x,
+    const float *poly_y,
+    int32_t n_verts,
+    uint32_t mode,
+    uint32_t rgba,
+    float progress,
+    uint64_t *dirty_bits,
+    int32_t num_words
+) {
+    if (!dst_bgra || !poly_x || !poly_y || W <= 0 || H <= 0 || n_verts < 3) return;
+    if (mode == 0u && !paper_origin) return;
+    float p = clampf(progress, 0.0f, 1.0f);
+    if (p <= 0.001f) return;
+
+    float min_fx = 1e9f, min_fy = 1e9f, max_fx = -1e9f, max_fy = -1e9f;
+    for (int32_t i = 0; i < n_verts; ++i) {
+        float x = poly_x[i];
+        float y = poly_y[i];
+        if (x < min_fx) min_fx = x;
+        if (x > max_fx) max_fx = x;
+        if (y < min_fy) min_fy = y;
+        if (y > max_fy) max_fy = y;
+    }
+
+    int32_t bx0 = clampi((int32_t)floorf(min_fx), 0, W);
+    int32_t bx1 = clampi((int32_t)ceilf(max_fx), 0, W);
+    int32_t by0 = clampi((int32_t)floorf(min_fy), 0, H);
+    int32_t by1 = clampi((int32_t)ceilf(max_fy), 0, H);
+    if (bx0 >= bx1 || by0 >= by1) return;
+
+    uint8_t sr = (uint8_t)(rgba & 0xFFu);
+    uint8_t sg = (uint8_t)((rgba >> 8) & 0xFFu);
+    uint8_t sb = (uint8_t)((rgba >> 16) & 0xFFu);
+    uint32_t base_a = (rgba >> 24) & 0xFFu;
+    if (mode == 0u && base_a == 0u) base_a = 255u;
+    uint32_t eff_a = (uint32_t)((float)base_a * p + 0.5f);
+    if (eff_a == 0u) return;
+
+    int32_t max_nodes = n_verts + 4;
+    float stack_nodes[256];
+    float *nodes = stack_nodes;
+    if (max_nodes > 256) {
+        nodes = (float *)malloc((size_t)max_nodes * sizeof(float));
+        if (!nodes) return;
+    }
+
+    /* 4x vertical supersampling per scanline for clean anti-aliased polygon edges */
+    size_t stride = (size_t)W * 4u;
+    int32_t bw = bx1 - bx0;
+    uint8_t *cov_row = ensure_cov_scratch((size_t)bw);
+    if (!cov_row) {
+        if (nodes != stack_nodes) free(nodes);
+        return;
+    }
+
+    static const float sub_y[4] = { 0.125f, 0.375f, 0.625f, 0.875f };
+
+    for (int32_t y = by0; y < by1; ++y) {
+        memset(cov_row, 0, (size_t)bw);
+        for (int32_t s = 0; s < 4; ++s) {
+            float fy = (float)y + sub_y[s];
+            int32_t n_int = 0;
+            for (int32_t i = 0, j = n_verts - 1; i < n_verts; j = i++) {
+                float yi = poly_y[i];
+                float yj = poly_y[j];
+                if ((yi < fy && yj >= fy) || (yj < fy && yi >= fy)) {
+                    float xi = poly_x[i];
+                    float xj = poly_x[j];
+                    float ix = xi + (fy - yi) / (yj - yi) * (xj - xi);
+                    if (n_int < max_nodes) {
+                        nodes[n_int++] = ix;
+                    }
+                }
+            }
+            if (n_int < 2) continue;
+            sort_floats(nodes, n_int);
+            for (int32_t k = 0; k + 1 < n_int; k += 2) {
+                float x_left = nodes[k];
+                float x_right = nodes[k + 1];
+                if (x_right <= (float)bx0 || x_left >= (float)bx1) continue;
+                int32_t ix0 = clampi((int32_t)floorf(x_left), bx0, bx1);
+                int32_t ix1 = clampi((int32_t)ceilf(x_right), bx0, bx1);
+                for (int32_t x = ix0; x < ix1; ++x) {
+                    float f0 = (float)x;
+                    float f1 = f0 + 1.0f;
+                    float ov = (x_right < f1 ? x_right : f1) - (x_left > f0 ? x_left : f0);
+                    if (ov > 0.0f) {
+                        uint32_t add = (uint32_t)(ov * 63.75f + 0.5f);
+                        uint32_t v = (uint32_t)cov_row[x - bx0] + add;
+                        cov_row[x - bx0] = (uint8_t)(v > 255u ? 255u : v);
+                    }
+                }
+            }
+        }
+
+        uint8_t *drow = dst_bgra + (size_t)y * stride;
+        const uint8_t *prow = paper_origin ? (paper_origin + (size_t)y * stride) : NULL;
+        for (int32_t lx = 0; lx < bw; ++lx) {
+            uint32_t cov = cov_row[lx];
+            if (cov == 0u) continue;
+            uint32_t a = (cov * eff_a + 127u) / 255u;
+            if (a == 0u) continue;
+            int32_t x = bx0 + lx;
+            uint8_t *dp = drow + (size_t)x * 4u;
+
+            if (mode == 0u) {
+                /* MODE_PAPER_COPY: blend original rag paper back over dst */
+                const uint8_t *pp = prow + (size_t)x * 4u;
+                blend_pixel_over(dp, pp[0], pp[1], pp[2], a);
+            } else if (mode == 1u) {
+                /* MODE_MULTIPLY */
+                uint32_t inv_a = 255u - a;
+                uint32_t mb = (dp[0] * (uint32_t)sb + 127u) / 255u;
+                uint32_t mg = (dp[1] * (uint32_t)sg + 127u) / 255u;
+                uint32_t mr = (dp[2] * (uint32_t)sr + 127u) / 255u;
+                dp[0] = (uint8_t)((dp[0] * inv_a + mb * a + 127u) / 255u);
+                dp[1] = (uint8_t)((dp[1] * inv_a + mg * a + 127u) / 255u);
+                dp[2] = (uint8_t)((dp[2] * inv_a + mr * a + 127u) / 255u);
+            } else {
+                /* MODE_ALPHA_OVER */
+                blend_pixel_over(dp, sb, sg, sr, a);
+            }
+        }
+    }
+
+    if (nodes != stack_nodes) free(nodes);
+    mark_dirty_rect(dirty_bits, num_words, W, H, bx0, by0, bx1, by1);
+}
+
 INKFLOW_API void inkflow_free_scratch(void) {
     free(g_cov_scratch);
     g_cov_scratch = NULL;

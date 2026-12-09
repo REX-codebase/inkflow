@@ -252,5 +252,75 @@ class TestInkFlowEngine(unittest.TestCase):
             self.assertTrue(out_png.exists() and out_png.stat().st_size > 1000)
             self.assertTrue(out_gif.exists() and out_gif.stat().st_size > 1000)
 
+
+    def test_paper3d_all_illusions_and_cairo_native_poly_parity(self):
+        import math
+        from inkflow import (
+            Camera25D,
+            cube_mesh,
+            octahedron_mesh,
+            polyhedron_items,
+            compass_turntable_strokes,
+            horizon_surface_items,
+            cyclohexane_chair_atoms_bonds,
+            wedge_dash_molecule_items,
+            vellum_slice_items,
+            origami_popup_basis_items,
+            depth_aperture_items,
+            create_notebook_paper_native,
+        )
+
+        W, H = 640, 360
+        _, paper = create_notebook_paper_surface(W, H, ruled=True, seed=7)
+
+        cam_cube = Camera25D(cx=160, cy=180, scale=68, yaw_deg=34, pitch_deg=24)
+        verts, faces = cube_mesh()
+        cube_it = polyhedron_items(verts, faces, cam_cube)
+        turn = compass_turntable_strokes(160, 235, rx=95, ry=36)
+
+        cam_surf = Camera25D(cx=470, cy=185, scale=42, yaw_deg=28, pitch_deg=28)
+        surf_it = horizon_surface_items(
+            lambda x, y: math.sin(math.hypot(x, y) * 1.4) * math.exp(-0.18 * (x * x + y * y)),
+            cam_surf,
+            n_slices=8,
+            n_samples=20,
+        )
+
+        # Combine polyhedron + horizon ribbons and verify Native vs Cairo parity
+        items = schedule_sequential([("strokes", turn, 0.5)] + cube_it + surf_it)
+        sc_cairo = IncrementalWhiteboardScene(paper, items, W=W, H=H, backend="cairo")
+        sc_native = IncrementalWhiteboardScene(paper, items, W=W, H=H, backend="native")
+
+        fc, _ = sc_cairo.render_frame(1.0)
+        fn, _ = sc_native.render_frame(1.0)
+        mean_diff = np.abs(fc[:, :, :3].astype(np.float32) - fn[:, :, :3].astype(np.float32)).mean()
+        self.assertLess(mean_diff, 1.0)
+
+        # Bit-exact backwards seek with poly masks
+        f_mid = sc_native.render_frame(0.5)[0].copy()
+        sc_native.render_frame(0.95)
+        f_back = sc_native.render_frame(0.5)[0].copy()
+        self.assertTrue(np.array_equal(f_mid, f_back))
+
+        # Smoke test remaining paper3d compilers (octahedron, cyclohexane, vellum, origami, aperture)
+        atoms, bonds = cyclohexane_chair_atoms_bonds()
+        mol_it = wedge_dash_molecule_items(atoms, bonds, Camera25D(cx=160, cy=180, scale=55))
+        vel_it = vellum_slice_items(Camera25D(cx=320, cy=180, scale=45))
+        ori_it = origami_popup_basis_items(480, 220, size=75)
+        apt_it = depth_aperture_items(320, 180, rx=80, ry=50)
+        oct_v, oct_f = octahedron_mesh()
+        oct_it = polyhedron_items(oct_v, oct_f, Camera25D(cx=160, cy=180, scale=55))
+
+        paper_nat = create_notebook_paper_native(W, H, ruled=True, seed=9)
+        sc_all = IncrementalWhiteboardScene(
+            paper_nat,
+            schedule_sequential(mol_it + vel_it + ori_it + apt_it + oct_it),
+            W=W,
+            H=H,
+            backend="native",
+        )
+        f_end, _ = sc_all.render_frame(1.0)
+        self.assertFalse(np.array_equal(paper_nat, f_end))
+
 if __name__ == "__main__":
     unittest.main()

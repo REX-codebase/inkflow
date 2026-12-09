@@ -108,6 +108,9 @@ class IncrementalWhiteboardScene:
 
         self.items = list(scheduled_items)
         self._paper_origin = np.ascontiguousarray(paper_buf[: self.H, : self.W, :])
+        self._paper_surf = cairo.ImageSurface.create_for_data(
+            self._paper_origin, cairo.FORMAT_ARGB32, self.W, self.H, self.W * 4
+        )
         self.baked_buf = np.empty_like(self._paper_origin)
         self.baked_surf = cairo.ImageSurface.create_for_data(
             self.baked_buf, cairo.FORMAT_ARGB32, self.W, self.H, self.W * 4
@@ -152,6 +155,41 @@ class IncrementalWhiteboardScene:
         if kind == "hl":
             x0, y_mid, w, h, col, seed = payload
             return ("hl", draw_organic_highlighter_progressive(ctx, x0, y_mid, w, h, p, color=col, seed=seed))
+        if kind == "poly":
+            raw_list = [payload] if isinstance(payload, dict) else list(payload)
+            n_poly = len(raw_list)
+            if n_poly == 0 or p <= 0.0:
+                return (None, None)
+            scaled = p * n_poly if n_poly > 1 else p
+            for k, item in enumerate(raw_list):
+                lp = p if n_poly == 1 else max(0.0, min(1.0, scaled - k))
+                if lp <= 0.001:
+                    break
+                pts = item.get("pts", [])
+                if len(pts) < 3:
+                    continue
+                mode = item.get("mode", "alpha_over")
+                col = item.get("color", (0.0, 0.0, 0.0))
+                alpha = float(item.get("alpha", 1.0)) * lp
+                ctx.save()
+                ctx.move_to(pts[0][0], pts[0][1])
+                for px, py in pts[1:]:
+                    ctx.line_to(px, py)
+                ctx.close_path()
+                if mode in ("paper_copy", 0):
+                    ctx.clip()
+                    ctx.set_source_surface(self._paper_surf, 0, 0)
+                    ctx.paint_with_alpha(alpha)
+                elif mode in ("multiply", 1):
+                    ctx.set_operator(cairo.OPERATOR_MULTIPLY)
+                    ctx.set_source_rgba(col[0], col[1], col[2], alpha)
+                    ctx.fill()
+                else:
+                    ctx.set_operator(cairo.OPERATOR_OVER)
+                    ctx.set_source_rgba(col[0], col[1], col[2], alpha)
+                    ctx.fill()
+                ctx.restore()
+            return (None, None)
         if kind == "art" and isinstance(payload, TracedWatercolorArt):
             return ("pen", payload.draw(ctx, p, view_top=0, view_bot=self.H))
         return (None, None)

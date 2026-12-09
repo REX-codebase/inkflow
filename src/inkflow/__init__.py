@@ -57,8 +57,24 @@ from .scene import (
     schedule_sequential,
     IncrementalWhiteboardScene,
 )
+from .paper3d import (
+    Camera25D,
+    dashed_stroke,
+    paper_knockout_poly,
+    hatch_polygon_strokes,
+    cube_mesh,
+    octahedron_mesh,
+    polyhedron_items,
+    compass_turntable_strokes,
+    horizon_surface_items,
+    cyclohexane_chair_atoms_bonds,
+    wedge_dash_molecule_items,
+    vellum_slice_items,
+    origami_popup_basis_items,
+    depth_aperture_items,
+)
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "INK",
@@ -104,4 +120,18 @@ __all__ = [
     "NativeWhiteboardScene",
     "PackedStrokeBatch",
     "native_available",
+    "Camera25D",
+    "dashed_stroke",
+    "paper_knockout_poly",
+    "hatch_polygon_strokes",
+    "cube_mesh",
+    "octahedron_mesh",
+    "polyhedron_items",
+    "compass_turntable_strokes",
+    "horizon_surface_items",
+    "cyclohexane_chair_atoms_bonds",
+    "wedge_dash_molecule_items",
+    "vellum_slice_items",
+    "origami_popup_basis_items",
+    "depth_aperture_items",
 ]

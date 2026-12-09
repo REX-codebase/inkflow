@@ -197,6 +197,22 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.inkflow_multiply_blit.restype = None
 
+    lib.inkflow_fill_polygon_mask.argtypes = [
+        _U8_P,
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _F32_P,
+        _F32_P,
+        ctypes.c_int32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_float,
+        _U64_P,
+        ctypes.c_int32,
+    ]
+    lib.inkflow_fill_polygon_mask.restype = None
+
     lib.inkflow_free_scratch.argtypes = []
     lib.inkflow_free_scratch.restype = None
     return lib
@@ -361,6 +377,36 @@ class PackedStrokeBatch:
         self.colors = colors
 
 
+_POLY_MODES = {
+    "paper_copy": 0,
+    "multiply": 1,
+    "alpha_over": 2,
+}
+
+
+class PackedPolyBatch:
+    """Pre-packed 2D polygon masks for InkFlow 2.5D paper-illusion rendering."""
+
+    __slots__ = ("polys",)
+
+    def __init__(self, payload: Any) -> None:
+        raw_list = [payload] if isinstance(payload, dict) else list(payload)
+        self.polys: List[Tuple[np.ndarray, np.ndarray, int, int, int]] = []
+        for item in raw_list:
+            pts = item.get("pts", [])
+            if len(pts) < 3:
+                continue
+            xs = np.ascontiguousarray([float(p[0]) for p in pts], dtype=np.float32)
+            ys = np.ascontiguousarray([float(p[1]) for p in pts], dtype=np.float32)
+            mode_val = item.get("mode", "alpha_over")
+            mode_int = mode_val if isinstance(mode_val, int) else _POLY_MODES.get(str(mode_val), 2)
+            col = item.get("color", (0.0, 0.0, 0.0))
+            alpha_f = float(item.get("alpha", 1.0))
+            alpha_u8 = max(0, min(255, int(round(alpha_f * 255.0))))
+            rgba = _color_to_rgba_u32(col, alpha_u8)
+            self.polys.append((xs, ys, len(pts), int(mode_int), rgba))
+
+
 class _NibSprite:
     __slots__ = ("bgra", "w", "h", "anchor_x", "anchor_y", "row_x0", "row_x1")
 
@@ -476,6 +522,8 @@ class NativeWhiteboardScene:
         for kind, payload, _, _ in self.items:
             if kind == "strokes":
                 self._packed.append(PackedStrokeBatch(payload))
+            elif kind == "poly":
+                self._packed.append(PackedPolyBatch(payload))
             else:
                 self._packed.append(payload)
 
@@ -493,6 +541,7 @@ class NativeWhiteboardScene:
         self._out_ty = ctypes.c_float(0.0)
         self._out_rgba = ctypes.c_uint32(0)
         self._out_has = ctypes.c_int32(0)
+        self._paper_origin_ptr = self._paper_origin.ctypes.data_as(_U8_P)
         self._baked_ptr = self.baked_buf.ctypes.data_as(_U8_P)
         self._frame_ptr = self.frame_buf.ctypes.data_as(_U8_P)
         self._dirty_ptr = self._dirty_bits.ctypes.data_as(_U64_P)
@@ -630,6 +679,30 @@ class NativeWhiteboardScene:
             if self._out_has.value:
                 return ("hl", (self._out_tx.value, self._out_ty.value, col))
             return ("hl", None)
+
+        if kind == "poly":
+            n_poly = len(packed.polys)
+            if n_poly == 0 or p <= 0.0:
+                return (None, None)
+            if n_poly == 1:
+                xs, ys, nv, mode_int, rgba = packed.polys[0]
+                self._lib.inkflow_fill_polygon_mask(
+                    dst_ptr, self._paper_origin_ptr, self.W, self.H,
+                    xs.ctypes.data_as(_F32_P), ys.ctypes.data_as(_F32_P),
+                    nv, mode_int, rgba, float(p), self._dirty_ptr, self._num_dirty_words,
+                )
+            else:
+                scaled = p * n_poly
+                for k, (xs, ys, nv, mode_int, rgba) in enumerate(packed.polys):
+                    lp = max(0.0, min(1.0, scaled - k))
+                    if lp <= 0.001:
+                        break
+                    self._lib.inkflow_fill_polygon_mask(
+                        dst_ptr, self._paper_origin_ptr, self.W, self.H,
+                        xs.ctypes.data_as(_F32_P), ys.ctypes.data_as(_F32_P),
+                        nv, mode_int, rgba, float(lp), self._dirty_ptr, self._num_dirty_words,
+                    )
+            return (None, None)
 
         if kind == "art":
             tip = self._draw_art_native(dst_ptr, packed, p, mark_dirty=True)
