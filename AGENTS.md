@@ -1,0 +1,43 @@
+# AGENTS.md — Operational Contract for AI Coding Agents
+
+This repository (`inkflow`) is a Python/Cairo stroke-by-stroke whiteboard, MathJax, and chemistry animation engine. Read this file before editing code or generating InkFlow scenes.
+
+## Repository Map
+
+```text
+src/inkflow/
+├── palette.py     # Color constants (INK, CRIMSON, ROYAL, ..., HL_YELLOW, ...)
+├── geometry.py    # Catmull-Rom splines, wobble, arrows, rings, boxes, lone pairs
+├── glyphs.py      # Single-stroke vector font (GLYPHS, LATEX_SYMBOLS, build_handwriting_strokes)
+├── mathjax.py     # Recursive-descent MathJax parser, Anchor, BBox, measure_mathjax_bbox, build_mathjax_strokes
+├── surface.py     # create_notebook_paper_surface, highlighters, calligraphic brush, nibs, TracedWatercolorArt
+├── scene.py       # schedule_sequential, IncrementalWhiteboardScene (frame/PNG/GIF/MP4/pan/audio)
+├── cli.py         # `inkflow render` and `inkflow benchmark` CLI
+└── sketch_core.py # Backwards-compatible re-export shim (do not add new logic here)
+```
+
+For full exact API signatures, supported vs. unsupported LaTeX grammar, deterministic layout formulas, and copy-pasteable templates, read [`docs/AGENT_PLAYBOOK.md`](docs/AGENT_PLAYBOOK.md).
+
+## Commands
+
+```bash
+# Run unit test suite (must pass 100% before finishing)
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+# Run CLI smoke test
+PYTHONPATH=src python3 -m inkflow.cli render '\sqrt{a^2 + b^2} = c' -o /tmp/smoke.png --highlight
+
+# Run 1080p benchmark
+PYTHONPATH=src python3 examples/benchmark.py
+```
+
+## Non-Negotiable Rules for Agents
+
+1. **Never guess highlighter positions or box heights**: Always call `bb = measure_mathjax_bbox(expr, size)` and use `bb.width`, `bb.height`, and `bb.y_mid(y)`.
+2. **Use `Anchor` attributes, not magic tuple indices**: Access `anchors["id"].cx`, `.cy`, `.top`, `.bottom`, `.left`, `.right` instead of `anchors["id"][3]`.
+3. **Never emit unsupported LaTeX commands**: Unknown `\commands` render literally as plain letters. Check the supported symbol/command table in `docs/AGENT_PLAYBOOK.md` before writing expressions. Do **not** use `\begin{...}`, `\matrix`, `\vec`, `\hat`, `\bar`, `\mathbb`, `\mathcal`, `\text{...}` with unsupported macros, or `\sqrt[n]{...}` (only `\sqrt{...}` is supported).
+4. **Always use raw Python strings (`r"..."`)** for MathJax expressions so `\frac`, `\theta`, `\nabla`, `\beta`, `\right` aren't eaten as Python escape sequences (`\f`, `\t`, `\n`, `\b`, `\r`).
+5. **Preserve strict single-pen scheduling**: Always pass items through `schedule_sequential([...])`. Never manually overlap `[t0, t1]` intervals.
+6. **Respect Cairo BGRA buffer invariants**: `IncrementalWhiteboardScene` requires a `(H, W, 4)` `uint8` BGRA array from `create_notebook_paper_surface()`. Slice `[:, :, :3]` for OpenCV BGR and `[:, :, [2, 1, 0]]` for Pillow RGB.
+7. **Visually verify generated scenes**: Whenever generating a new animation or demo, render both `norm_t = 0.5` and `norm_t = 1.0` PNGs and inspect them to confirm zero text overlap, zero margin clipping, and readable arrow bends.
+8. **Do not regress 1080p baking speed**: Never put `ctx.push_group()` inside a per-stroke or per-segment loop without tight bounding-box clipping. Run `examples/benchmark.py` after any change to `surface.py` or `scene.py`.

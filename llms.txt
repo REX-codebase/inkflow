@@ -1,0 +1,17 @@
+# InkFlow
+
+> Stroke-by-stroke hand-drawn editorial whiteboard, MathJax, and organic chemistry animation engine built in Python on Cairo and NumPy.
+
+## Documentation
+
+- [README](README.md): Overview, live Python-rendered GIF demos, quickstart, and measured 1080p performance.
+- [AGENTS.md](AGENTS.md): Concise operational contract, commands, and non-negotiable invariants for AI coding agents.
+- [Agent Playbook](docs/AGENT_PLAYBOOK.md): Complete deterministic API reference, exact supported vs. unsupported LaTeX grammar, layout formulas, copy-paste templates, and self-verification loop for AI agents.
+- [Human Guide](docs/HUMAN_GUIDE.md): Deep engineering guide covering the single-stroke mental model, tutorials, scrollable narrated MP4 workflows, and Cairo baking internals.
+
+## Examples
+
+- [Hero Showcase](examples/hero_showcase.py): Renders `assets/hero-live.gif` directly via `IncrementalWhiteboardScene`.
+- [Aldol Mechanism](examples/aldol_mechanism.py): Organic chemistry mechanism with `\anchor`, `\updouble`, `\xrightleftharpoons`, `\boxed`, lone pairs, and curved electron-pushing arrows.
+- [Calculus & Rings](examples/calculus_and_rings.py): Fractions, integrals, Greek letters, and hand-sketched benzene ring with exterior Kekulé resonance arrows.
+- [1080p Benchmark](examples/benchmark.py): Measures procedural paper generation and 300-frame 1920x1080 incremental Cairo baking throughput.

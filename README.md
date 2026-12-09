@@ -212,6 +212,17 @@ python -m unittest discover -s tests -v
 
 ---
 
+## Documentation
+
+| Audience | Document | What's Inside |
+| :--- | :--- | :--- |
+| **Humans** | [`docs/HUMAN_GUIDE.md`](docs/HUMAN_GUIDE.md) | Single-stroke mental model, step-by-step tutorials, anchors, scrollable narrated MP4s, and Cairo baking internals |
+| **AI Agents** | [`AGENTS.md`](AGENTS.md) | Root operational contract, verification commands, and non-negotiable invariants |
+| **AI Agents** | [`docs/AGENT_PLAYBOOK.md`](docs/AGENT_PLAYBOOK.md) | Exact API signatures, supported vs. unsupported LaTeX table, deterministic layout formulas, and copy-paste blueprints |
+| **LLMs / Indexers** | [`llms.txt`](llms.txt) | Machine-readable repository index |
+
+---
+
 ## What's Next
 
 - **Expanded MathJax parser**: matrices, alignment environments (`&`), and arbitrary-index roots (`\sqrt[n]{x}`).
