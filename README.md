@@ -217,6 +217,7 @@ python -m unittest discover -s tests -v
 | Audience | Document | What's Inside |
 | :--- | :--- | :--- |
 | **Humans** | [`docs/HUMAN_GUIDE.md`](docs/HUMAN_GUIDE.md) | Single-stroke mental model, step-by-step tutorials, anchors, scrollable narrated MP4s, and Cairo baking internals |
+| **AI Agent Skill** | [`SKILL.md`](SKILL.md) | Installable director-grade skill: 4-phase storyboard workflow, audio-first sync, zero-collision layout, and mandatory visual QA |
 | **AI Agents** | [`AGENTS.md`](AGENTS.md) | Root operational contract, verification commands, and non-negotiable invariants |
 | **AI Agents** | [`docs/AGENT_PLAYBOOK.md`](docs/AGENT_PLAYBOOK.md) | Exact API signatures, supported vs. unsupported LaTeX table, deterministic layout formulas, and copy-paste blueprints |
 | **LLMs / Indexers** | [`llms.txt`](llms.txt) | Machine-readable repository index |

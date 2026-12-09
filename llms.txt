@@ -5,6 +5,7 @@
 ## Documentation
 
 - [README](README.md): Overview, live Python-rendered GIF demos, quickstart, and measured 1080p performance.
+- [SKILL.md](SKILL.md): Installable director-grade AI agent skill (storyboard, deterministic layout, audio-first MP4 sync, visual QA gate).
 - [AGENTS.md](AGENTS.md): Concise operational contract, commands, and non-negotiable invariants for AI coding agents.
 - [Agent Playbook](docs/AGENT_PLAYBOOK.md): Complete deterministic API reference, exact supported vs. unsupported LaTeX grammar, layout formulas, copy-paste templates, and self-verification loop for AI agents.
 - [Human Guide](docs/HUMAN_GUIDE.md): Deep engineering guide covering the single-stroke mental model, tutorials, scrollable narrated MP4 workflows, and Cairo baking internals.
