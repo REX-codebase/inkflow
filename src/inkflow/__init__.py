@@ -47,12 +47,18 @@ from .surface import (
     draw_fountain_pen_nib,
     TracedWatercolorArt,
 )
+from .native_backend import (
+    NativeWhiteboardScene,
+    PackedStrokeBatch,
+    create_notebook_paper_native,
+    native_available,
+)
 from .scene import (
     schedule_sequential,
     IncrementalWhiteboardScene,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "INK",
@@ -88,10 +94,14 @@ __all__ = [
     "hand_line_stroke",
     "hand_polygon_ring_strokes",
     "create_notebook_paper_surface",
+    "create_notebook_paper_native",
     "draw_organic_highlighter_progressive",
     "draw_chisel_highlighter_nib",
     "draw_brush_strokes_progressive",
     "draw_fountain_pen_nib",
     "TracedWatercolorArt",
     "IncrementalWhiteboardScene",
+    "NativeWhiteboardScene",
+    "PackedStrokeBatch",
+    "native_available",
 ]

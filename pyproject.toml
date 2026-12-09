@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inkflow"
-version = "0.3.0"
+version = "0.4.0"
 description = "Stroke-by-stroke hand-drawn editorial whiteboard & MathJax animation engine."
 readme = "README.md"
 license = { text = "MIT" }
@@ -31,4 +31,4 @@ inkflow = "inkflow.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-inkflow = ["py.typed"]
+inkflow = ["py.typed", "_native/*.c"]

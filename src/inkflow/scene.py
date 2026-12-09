@@ -1,4 +1,4 @@
-"""Single-pen sequential scheduler and incremental Cairo baked-canvas scene renderer."""
+"""Single-pen sequential scheduler and incremental whiteboard scene renderer."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import cairo
 import cv2
 import numpy as np
 
+from .native_backend import NativeWhiteboardScene, native_available
 from .surface import (
     TracedWatercolorArt,
     draw_brush_strokes_progressive,
@@ -47,12 +48,15 @@ def schedule_sequential(
 
 
 class IncrementalWhiteboardScene:
-    """Renders strictly sequential items onto a persistent baked Cairo surface.
+    """Renders strictly sequential items onto a persistent baked surface.
 
-    Completed items are baked once onto ``baked_surf`` and memcpy'd per frame; only the
-    single active item and nib are rasterized live. Seeking backwards automatically
-    resets the baked state cleanly. Optional ``viewport_h`` enables vertical camera
-    panning across a tall scrollable canvas via ``offset_y``.
+    Supports two backends via ``backend="auto" | "native" | "cairo"``:
+    - ``"native"``: C11 SDF capsule + 64x64 dirty-tile software renderer (default when available)
+    - ``"cairo"``: Incremental PyCairo baked-canvas renderer (universal fallback)
+
+    Seeking backwards automatically resets the baked state cleanly. Optional
+    ``viewport_h`` enables vertical camera panning across a tall scrollable
+    canvas via ``offset_y``.
     """
 
     def __init__(
@@ -62,13 +66,38 @@ class IncrementalWhiteboardScene:
         W: Optional[int] = None,
         H: Optional[int] = None,
         viewport_h: Optional[int] = None,
+        backend: str = "auto",
     ) -> None:
+        if backend not in ("auto", "native", "cairo"):
+            raise ValueError(f"backend must be 'auto', 'native', or 'cairo', got {backend!r}")
+
+        use_native = (backend == "native") or (backend == "auto" and native_available())
+        self._native: Optional[NativeWhiteboardScene] = None
+
+        if use_native:
+            self._native = NativeWhiteboardScene(
+                paper_buf=paper_buf,
+                scheduled_items=scheduled_items,
+                W=W,
+                H=H,
+                viewport_h=viewport_h,
+            )
+            self.backend = "native"
+            self.W = self._native.W
+            self.H = self._native.H
+            self.viewport_h = self._native.viewport_h
+            self.items = self._native.items
+            self.baked_buf = self._native.baked_buf
+            self.frame_buf = self._native.frame_buf
+            return
+
         if not isinstance(paper_buf, np.ndarray) or paper_buf.ndim != 3 or paper_buf.shape[2] != 4:
             raise ValueError("paper_buf must be a 3D NumPy array with shape (H, W, 4) in BGRA format")
         if paper_buf.dtype != np.uint8:
             raise ValueError(f"paper_buf must have dtype uint8, got {paper_buf.dtype}")
 
         h_buf, w_buf = paper_buf.shape[:2]
+        self.backend = "cairo"
         self.W = W if W is not None else w_buf
         self.H = H if H is not None else h_buf
         if self.W > w_buf or self.H > h_buf:
@@ -91,11 +120,27 @@ class IncrementalWhiteboardScene:
         self.frame_ctx = cairo.Context(self.frame_surf)
         self.reset()
 
+    @property
+    def baked_up_to(self) -> int:
+        if self._native is not None:
+            return self._native.baked_up_to
+        return self._baked_up_to
+
+    @baked_up_to.setter
+    def baked_up_to(self, value: int) -> None:
+        if self._native is not None:
+            self._native.baked_up_to = value
+        else:
+            self._baked_up_to = value
+
     def reset(self) -> None:
         """Restore the baked canvas to blank paper so the scene can be replayed or sought backwards."""
+        if self._native is not None:
+            self._native.reset()
+            return
         np.copyto(self.baked_buf, self._paper_origin)
         self.baked_surf.mark_dirty()
-        self.baked_up_to = 0
+        self._baked_up_to = 0
         self._last_t = -1.0
         for kind, payload, _, _ in self.items:
             if kind == "art" and isinstance(payload, TracedWatercolorArt):
@@ -117,22 +162,25 @@ class IncrementalWhiteboardScene:
         When ``viewport_h`` is set on the scene, returns the ``(viewport_h, W, 4)``
         cropped camera window starting at vertical scroll ``offset_y``.
         """
+        if self._native is not None:
+            return self._native.render_frame(norm_t, offset_y=offset_y)
+
         norm_t = max(0.0, min(1.0, float(norm_t)))
         if norm_t < self._last_t:
             self.reset()
         self._last_t = norm_t
 
-        while self.baked_up_to < len(self.items) and norm_t >= self.items[self.baked_up_to][3]:
-            kind, payload, t0, t1 = self.items[self.baked_up_to]
+        while self._baked_up_to < len(self.items) and norm_t >= self.items[self._baked_up_to][3]:
+            kind, payload, t0, t1 = self.items[self._baked_up_to]
             self._draw_item(self.baked_ctx, kind, payload, 1.0)
-            self.baked_up_to += 1
+            self._baked_up_to += 1
 
         np.copyto(self.frame_buf, self.baked_buf)
         self.frame_surf.mark_dirty()
 
         is_drawing = False
-        if self.baked_up_to < len(self.items):
-            kind, payload, t0, t1 = self.items[self.baked_up_to]
+        if self._baked_up_to < len(self.items):
+            kind, payload, t0, t1 = self.items[self._baked_up_to]
             if norm_t > t0:
                 p = min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
                 tool, tip = self._draw_item(self.frame_ctx, kind, payload, p)
@@ -151,6 +199,8 @@ class IncrementalWhiteboardScene:
 
     def render_png(self, out_path: Union[str, Path], norm_t: float = 1.0, offset_y: float = 0.0) -> Path:
         """Render a single frame at ``norm_t`` directly to a PNG file."""
+        if self._native is not None:
+            return self._native.render_png(out_path, norm_t=norm_t, offset_y=offset_y)
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         bgra, _ = self.render_frame(norm_t, offset_y=offset_y)
@@ -167,6 +217,15 @@ class IncrementalWhiteboardScene:
         offset_y_fn: Optional[Callable[[float], float]] = None,
     ) -> Path:
         """Render the full animated whiteboard sequence directly to an optimized looping GIF."""
+        if self._native is not None:
+            return self._native.render_gif(
+                out_path,
+                fps=fps,
+                duration_s=duration_s,
+                hold_end_s=hold_end_s,
+                colors=colors,
+                offset_y_fn=offset_y_fn,
+            )
         from PIL import Image
 
         out = Path(out_path)
@@ -211,6 +270,16 @@ class IncrementalWhiteboardScene:
         offset_y_fn: Optional[Callable[[float], float]] = None,
     ) -> Path:
         """Stream frames directly to ffmpeg to encode an H.264 MP4 (optionally muxing an audio track)."""
+        if self._native is not None:
+            return self._native.render_mp4(
+                out_path,
+                fps=fps,
+                duration_s=duration_s,
+                hold_end_s=hold_end_s,
+                crf=crf,
+                audio_path=audio_path,
+                offset_y_fn=offset_y_fn,
+            )
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         self.reset()

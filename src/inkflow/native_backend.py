@@ -1,0 +1,799 @@
+"""Native C11 fast software renderer backend for InkFlow.
+
+Auto-compiles ``_native/inkflow_core.c`` into a platform shared library on first
+import (when a C compiler is available) and drives it via ``ctypes`` with:
+- Procedural rag-paper & resolution-scaled notebook ruling shader
+- 64x64 tile dirty-rect incremental baking (zero full-frame memcpy per frame)
+- Analytic tapered capsule SDF stroke rasterizer with max-coverage union
+- Multiply-blended organic chisel highlighter
+- Pre-baked premultiplied BGRA nib sprite cache with row-span blitting
+"""
+
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+from .palette import INK
+
+Color = Tuple[float, float, float]
+Point = Tuple[float, float]
+ScheduledItem = Tuple[str, Any, float, float]
+
+_NATIVE_DIR = Path(__file__).resolve().parent / "_native"
+_C_SOURCE = _NATIVE_DIR / "inkflow_core.c"
+
+_LIB_HANDLE: Optional[ctypes.CDLL] = None
+_LIB_TRIED: bool = False
+_LIB_ERROR: Optional[str] = None
+
+# Pointer types for ctypes
+_U8_P = ctypes.POINTER(ctypes.c_uint8)
+_I32_P = ctypes.POINTER(ctypes.c_int32)
+_U32_P = ctypes.POINTER(ctypes.c_uint32)
+_U64_P = ctypes.POINTER(ctypes.c_uint64)
+_F32_P = ctypes.POINTER(ctypes.c_float)
+
+
+def _shared_lib_name() -> str:
+    if sys.platform == "win32":
+        return "inkflow_core.dll"
+    if sys.platform == "darwin":
+        return "libinkflow_core.dylib"
+    return "libinkflow_core.so"
+
+
+def _candidate_lib_paths() -> List[Path]:
+    name = _shared_lib_name()
+    paths = [_NATIVE_DIR / name]
+    cache_root = Path(os.environ.get("INKFLOW_CACHE_DIR", Path.home() / ".cache" / "inkflow"))
+    paths.append(cache_root / name)
+    return paths
+
+
+def _compile_native_lib(dst_path: Path) -> bool:
+    if not _C_SOURCE.exists():
+        return False
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = dst_path.with_suffix(dst_path.suffix + f".tmp.{os.getpid()}")
+
+    compilers: List[List[str]] = []
+    if sys.platform == "win32":
+        for cc in ("gcc", "clang"):
+            if shutil.which(cc):
+                compilers.append([cc, "-std=c11", "-O3", "-shared", str(_C_SOURCE), "-o", str(tmp_out), "-lm"])
+        if shutil.which("cl"):
+            compilers.append(["cl", "/nologo", "/O2", "/LD", str(_C_SOURCE), f"/Fe:{tmp_out}"])
+    elif sys.platform == "darwin":
+        for cc in ("clang", "gcc", "cc"):
+            if shutil.which(cc):
+                compilers.append([cc, "-std=c11", "-O3", "-dynamiclib", "-fPIC", str(_C_SOURCE), "-o", str(tmp_out), "-lm"])
+    else:
+        for cc in ("gcc", "clang", "cc"):
+            if shutil.which(cc):
+                compilers.append([cc, "-std=c11", "-O3", "-shared", "-fPIC", str(_C_SOURCE), "-o", str(tmp_out), "-lm"])
+
+    for cmd in compilers:
+        try:
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            if res.returncode == 0 and tmp_out.exists():
+                os.replace(tmp_out, dst_path)
+                return True
+        except OSError:
+            pass
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+    return False
+
+
+def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
+    lib.inkflow_create_paper.argtypes = [
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_uint64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.inkflow_create_paper.restype = None
+
+    lib.inkflow_tile_restore.argtypes = [
+        _U8_P,
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _U64_P,
+        ctypes.c_int32,
+    ]
+    lib.inkflow_tile_restore.restype = ctypes.c_int32
+
+    lib.inkflow_draw_strokes.argtypes = [
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _F32_P,
+        _F32_P,
+        _F32_P,
+        _F32_P,
+        _U32_P,
+        _U32_P,
+        _F32_P,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_float,
+        _U64_P,
+        ctypes.c_int32,
+        _F32_P,
+        _F32_P,
+        _U32_P,
+        _I32_P,
+    ]
+    lib.inkflow_draw_strokes.restype = None
+
+    lib.inkflow_draw_highlighter.argtypes = [
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_int32,
+        ctypes.c_float,
+        _U64_P,
+        ctypes.c_int32,
+        _F32_P,
+        _F32_P,
+        _I32_P,
+    ]
+    lib.inkflow_draw_highlighter.restype = None
+
+    lib.inkflow_blit_sprite.argtypes = [
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _I32_P,
+        _I32_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _U64_P,
+        ctypes.c_int32,
+    ]
+    lib.inkflow_blit_sprite.restype = None
+
+    lib.inkflow_multiply_blit.argtypes = [
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _U64_P,
+        ctypes.c_int32,
+    ]
+    lib.inkflow_multiply_blit.restype = None
+
+    lib.inkflow_free_scratch.argtypes = []
+    lib.inkflow_free_scratch.restype = None
+    return lib
+
+
+def _load_native_lib() -> Optional[ctypes.CDLL]:
+    global _LIB_HANDLE, _LIB_TRIED, _LIB_ERROR
+    if _LIB_TRIED:
+        return _LIB_HANDLE
+    _LIB_TRIED = True
+
+    src_mtime = _C_SOURCE.stat().st_mtime if _C_SOURCE.exists() else 0.0
+    candidates = _candidate_lib_paths()
+
+    # 1. Try existing up-to-date binary
+    for path in candidates:
+        if path.exists() and path.stat().st_mtime >= src_mtime:
+            try:
+                _LIB_HANDLE = _configure_signatures(ctypes.CDLL(str(path)))
+                return _LIB_HANDLE
+            except OSError as exc:
+                _LIB_ERROR = str(exc)
+
+    # 2. Auto-compile into the first writable candidate path (or temp dir)
+    targets = list(candidates) + [Path(tempfile.gettempdir()) / "inkflow_native" / _shared_lib_name()]
+    for target in targets:
+        try:
+            if _compile_native_lib(target):
+                _LIB_HANDLE = _configure_signatures(ctypes.CDLL(str(target)))
+                return _LIB_HANDLE
+        except OSError as exc:
+            _LIB_ERROR = str(exc)
+
+    return None
+
+
+def native_available() -> bool:
+    """Return True if the C11 native renderer library is loaded and ready."""
+    return _load_native_lib() is not None
+
+
+def create_notebook_paper_native(
+    W: int = 1920,
+    H: int = 1080,
+    ruled: bool = True,
+    seed: int = 42,
+    margin_x: Optional[int] = None,
+    rule_spacing: Optional[int] = None,
+    top_margin: Optional[int] = None,
+) -> np.ndarray:
+    """Generate warm rag-paper BGRA buffer directly in the C11 native core."""
+    lib = _load_native_lib()
+    if lib is None:
+        raise RuntimeError(f"InkFlow native library is unavailable ({_LIB_ERROR or 'no C compiler found'})")
+    buf = np.empty((H, W, 4), dtype=np.uint8)
+    lib.inkflow_create_paper(
+        buf.ctypes.data_as(_U8_P),
+        int(W),
+        int(H),
+        1 if ruled else 0,
+        int(seed) & 0xFFFFFFFFFFFFFFFF,
+        -1 if margin_x is None else int(margin_x),
+        -1 if rule_spacing is None else int(rule_spacing),
+        -1 if top_margin is None else int(top_margin),
+    )
+    return buf
+
+
+def _color_to_rgba_u32(color: Color, alpha_u8: int = 242) -> int:
+    r = max(0, min(255, int(round(color[0] * 255.0))))
+    g = max(0, min(255, int(round(color[1] * 255.0))))
+    b = max(0, min(255, int(round(color[2] * 255.0))))
+    return (alpha_u8 << 24) | (b << 16) | (g << 8) | r
+
+
+class PackedStrokeBatch:
+    """Contiguous Structure-of-Arrays (SoA) stroke geometry packed once at scene init."""
+
+    __slots__ = (
+        "pts_x",
+        "pts_y",
+        "pts_r",
+        "prefix_len",
+        "stroke_off",
+        "stroke_rgba",
+        "stroke_len",
+        "num_strokes",
+        "colors",
+    )
+
+    def __init__(self, strokes: Sequence[Any]) -> None:
+        xs: List[float] = []
+        ys: List[float] = []
+        rs: List[float] = []
+        plens: List[float] = []
+        offs: List[int] = [0]
+        rgbas: List[int] = []
+        slens: List[float] = []
+        colors: List[Color] = []
+
+        for s in strokes:
+            if isinstance(s, dict):
+                pts = s["pts"]
+                col = s.get("color", INK)
+                bw = float(s.get("width", 2.4))
+            else:
+                pts = s
+                col = INK
+                bw = 2.4
+            n = len(pts)
+            if n < 2:
+                continue
+
+            seg_lens: List[float] = []
+            acc = 0.0
+            local_plen = [0.0]
+            for i in range(n - 1):
+                dx = float(pts[i + 1][0]) - float(pts[i][0])
+                dy = float(pts[i + 1][1]) - float(pts[i][1])
+                seg = math.hypot(dx, dy)
+                seg_lens.append(seg)
+                acc += seg
+                local_plen.append(acc)
+
+            eff_len = max(1.0, acc)
+            # Compute pressure-tapered half-width per segment, then average onto vertices
+            seg_r: List[float] = []
+            for i in range(n - 1):
+                seg = seg_lens[i]
+                dy = float(pts[i + 1][1]) - float(pts[i][1])
+                t_along = (local_plen[i] + seg * 0.5) / eff_len
+                t_c = min(1.0, max(0.05, t_along))
+                w = bw * (0.68 + 0.42 * (math.sin(t_c * math.pi) ** 0.35)) * (
+                    1.0 + 0.32 * max(0.0, dy / (seg + 1e-5))
+                )
+                seg_r.append(0.5 * w)
+
+            for i in range(n):
+                xs.append(float(pts[i][0]))
+                ys.append(float(pts[i][1]))
+                plens.append(local_plen[i])
+                if i == 0:
+                    rs.append(seg_r[0])
+                elif i == n - 1:
+                    rs.append(seg_r[-1])
+                else:
+                    rs.append(0.5 * (seg_r[i - 1] + seg_r[i]))
+
+            offs.append(len(xs))
+            rgbas.append(_color_to_rgba_u32(col, 242))
+            slens.append(eff_len)
+            colors.append(col)
+
+        self.pts_x = np.ascontiguousarray(xs, dtype=np.float32)
+        self.pts_y = np.ascontiguousarray(ys, dtype=np.float32)
+        self.pts_r = np.ascontiguousarray(rs, dtype=np.float32)
+        self.prefix_len = np.ascontiguousarray(plens, dtype=np.float32)
+        self.stroke_off = np.ascontiguousarray(offs, dtype=np.uint32)
+        self.stroke_rgba = np.ascontiguousarray(rgbas, dtype=np.uint32)
+        self.stroke_len = np.ascontiguousarray(slens, dtype=np.float32)
+        self.num_strokes = len(slens)
+        self.colors = colors
+
+
+class _NibSprite:
+    __slots__ = ("bgra", "w", "h", "anchor_x", "anchor_y", "row_x0", "row_x1")
+
+    def __init__(self, bgra: np.ndarray, anchor_x: int, anchor_y: int) -> None:
+        self.bgra = np.ascontiguousarray(bgra, dtype=np.uint8)
+        self.h, self.w = self.bgra.shape[:2]
+        self.anchor_x = anchor_x
+        self.anchor_y = anchor_y
+        alpha = self.bgra[:, :, 3]
+        rx0 = np.zeros(self.h, dtype=np.int32)
+        rx1 = np.zeros(self.h, dtype=np.int32)
+        for y in range(self.h):
+            nz = np.flatnonzero(alpha[y])
+            if nz.size > 0:
+                rx0[y] = int(nz[0])
+                rx1[y] = int(nz[-1]) + 1
+        self.row_x0 = np.ascontiguousarray(rx0, dtype=np.int32)
+        self.row_x1 = np.ascontiguousarray(rx1, dtype=np.int32)
+
+
+_NIB_CACHE: Dict[Tuple[str, int, int, int], _NibSprite] = {}
+
+
+def _bake_nib_sprite(kind: str, color: Color) -> _NibSprite:
+    key = (
+        kind,
+        max(0, min(255, int(round(color[0] * 255.0)))),
+        max(0, min(255, int(round(color[1] * 255.0)))),
+        max(0, min(255, int(round(color[2] * 255.0)))),
+    )
+    cached = _NIB_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    if kind == "pen":
+        sw, sh, ax, ay = 256, 192, 24, 152
+    else:
+        sw, sh, ax, ay = 240, 180, 24, 144
+
+    bgra = np.zeros((sh, sw, 4), dtype=np.uint8)
+    try:
+        import cairo
+        from .surface import draw_chisel_highlighter_nib, draw_fountain_pen_nib
+
+        surf = cairo.ImageSurface.create_for_data(bgra, cairo.FORMAT_ARGB32, sw, sh, sw * 4)
+        ctx = cairo.Context(surf)
+        if kind == "pen":
+            draw_fountain_pen_nib(ctx, float(ax), float(ay), color=color)
+        else:
+            draw_chisel_highlighter_nib(ctx, float(ax), float(ay), color=color)
+        surf.flush()
+    except Exception:
+        # Pure-NumPy fallback nib when pycairo is absent
+        yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+        dx = xx - float(ax)
+        dy = yy - float(ay)
+        ang = 0.72 if kind == "pen" else 0.68
+        ca, sa = math.cos(ang), math.sin(ang)
+        u = dx * ca - dy * sa
+        v = dx * sa + dy * ca
+        r8, g8, b8 = key[1], key[2], key[3]
+        if kind == "pen":
+            nib = (u >= 0) & (u <= 44) & (np.abs(v) <= np.minimum(9.0, 1.5 + u * 0.22))
+            barrel = (u > 44) & (u <= 190) & (np.abs(v) <= 11.0)
+            bgra[nib] = [175, 175, 172, 255]
+            bgra[barrel] = [b8, g8, r8, 255]
+        else:
+            tip = (u >= -4) & (u <= 22) & (np.abs(v) <= 11.0)
+            body = (u > 22) & (u <= 175) & (np.abs(v) <= 15.0)
+            bgra[tip] = [int(b8 * 0.9), int(g8 * 0.9), int(r8 * 0.9), 255]
+            bgra[body] = [b8, g8, r8, 255]
+
+    sprite = _NibSprite(bgra, ax, ay)
+    _NIB_CACHE[key] = sprite
+    return sprite
+
+
+class NativeWhiteboardScene:
+    """Ultra-fast C11 native software renderer with 64x64 tile dirty-rect baking.
+
+    Drop-in API parity with :class:`inkflow.scene.IncrementalWhiteboardScene`.
+    """
+
+    def __init__(
+        self,
+        paper_buf: np.ndarray,
+        scheduled_items: Sequence[ScheduledItem],
+        W: Optional[int] = None,
+        H: Optional[int] = None,
+        viewport_h: Optional[int] = None,
+    ) -> None:
+        lib = _load_native_lib()
+        if lib is None:
+            raise RuntimeError(f"InkFlow native library is unavailable ({_LIB_ERROR or 'no C compiler found'})")
+        self._lib = lib
+
+        if not isinstance(paper_buf, np.ndarray) or paper_buf.ndim != 3 or paper_buf.shape[2] != 4:
+            raise ValueError("paper_buf must be a 3D NumPy array with shape (H, W, 4) in BGRA format")
+        if paper_buf.dtype != np.uint8:
+            raise ValueError(f"paper_buf must have dtype uint8, got {paper_buf.dtype}")
+
+        h_buf, w_buf = paper_buf.shape[:2]
+        self.W = W if W is not None else w_buf
+        self.H = H if H is not None else h_buf
+        if self.W > w_buf or self.H > h_buf:
+            raise ValueError(f"Requested ({self.W}x{self.H}) exceeds paper_buf ({w_buf}x{h_buf})")
+        if viewport_h is not None and (viewport_h <= 0 or viewport_h > self.H):
+            raise ValueError(f"viewport_h must be in (0, {self.H}], got {viewport_h}")
+        self.viewport_h = viewport_h
+
+        self.items = list(scheduled_items)
+        self._packed: List[Any] = []
+        for kind, payload, _, _ in self.items:
+            if kind == "strokes":
+                self._packed.append(PackedStrokeBatch(payload))
+            else:
+                self._packed.append(payload)
+
+        self._paper_origin = np.ascontiguousarray(paper_buf[: self.H, : self.W, :])
+        self.baked_buf = np.empty_like(self._paper_origin)
+        self.frame_buf = np.empty_like(self._paper_origin)
+
+        tiles_x = (self.W + 63) >> 6
+        tiles_y = (self.H + 63) >> 6
+        self._num_dirty_words = max(1, ((tiles_x * tiles_y) + 63) >> 6)
+        self._dirty_bits = np.zeros(self._num_dirty_words, dtype=np.uint64)
+
+        # Reusable ctypes out-parameters (zero per-frame Python allocations)
+        self._out_tx = ctypes.c_float(0.0)
+        self._out_ty = ctypes.c_float(0.0)
+        self._out_rgba = ctypes.c_uint32(0)
+        self._out_has = ctypes.c_int32(0)
+        self._baked_ptr = self.baked_buf.ctypes.data_as(_U8_P)
+        self._frame_ptr = self.frame_buf.ctypes.data_as(_U8_P)
+        self._dirty_ptr = self._dirty_bits.ctypes.data_as(_U64_P)
+
+        self.reset()
+
+    def reset(self) -> None:
+        """Restore baked and active buffers to blank paper for replay or backwards seek."""
+        np.copyto(self.baked_buf, self._paper_origin)
+        np.copyto(self.frame_buf, self._paper_origin)
+        self._dirty_bits.fill(0)
+        self.baked_up_to = 0
+        self._last_t = -1.0
+        for kind, payload, _, _ in self.items:
+            if kind == "art" and hasattr(payload, "reset"):
+                payload.reset()
+
+    def _draw_art_native(
+        self,
+        dst_ptr: Any,
+        art: Any,
+        p: float,
+        mark_dirty: bool,
+    ) -> Optional[Tuple[float, float, Color]]:
+        if p < art._last_progress:
+            art.reset()
+        art._last_progress = p
+        if p <= 0.0:
+            return None
+        active_tip = None
+        if p < 0.82:
+            tip = art._advance_ink_to((p / 0.82) * art.total_len)
+            if tip is not None:
+                active_tip = (tip[0], tip[1], INK)
+            wash_p = 0.0
+        else:
+            if not art.finished_ink:
+                art._advance_ink_to(art.total_len)
+                art.reveal_mask[:, :] = 255
+                art.finished_ink = True
+            wash_p = min(1.0, (p - 0.82) / 0.18)
+
+        rkey = round(p, 3)
+        if rkey != art._last_key or not hasattr(art, "_native_comp"):
+            art._last_key = rkey
+            if wash_p <= 0.0:
+                comp = np.where((art.reveal_mask > 0)[:, :, None], art.ink_bgr, 255).astype(np.uint8)
+            elif wash_p >= 1.0:
+                comp = art.wash_bgr
+            else:
+                sw = np.clip((wash_p * 1.18 - art.wash_order) / 0.18, 0.0, 1.0)[:, :, None]
+                comp = (
+                    art.ink_bgr.astype(np.float32) * (1.0 - sw) + art.wash_bgr.astype(np.float32) * sw
+                ).astype(np.uint8)
+            art._native_comp = np.ascontiguousarray(comp, dtype=np.uint8)
+
+        self._lib.inkflow_multiply_blit(
+            dst_ptr,
+            self.W,
+            self.H,
+            art._native_comp.ctypes.data_as(_U8_P),
+            art.w,
+            art.h,
+            int(art.x0),
+            int(art.y0),
+            self._dirty_ptr if mark_dirty else None,
+            self._num_dirty_words if mark_dirty else 0,
+        )
+        return active_tip
+
+    def _draw_packed_item(
+        self,
+        dst_ptr: Any,
+        idx: int,
+        p: float,
+    ) -> Tuple[Optional[str], Optional[Tuple[float, float, Color]]]:
+        kind = self.items[idx][0]
+        packed = self._packed[idx]
+
+        if kind == "strokes":
+            if packed.num_strokes == 0:
+                return (None, None)
+            self._lib.inkflow_draw_strokes(
+                dst_ptr,
+                self.W,
+                self.H,
+                packed.pts_x.ctypes.data_as(_F32_P),
+                packed.pts_y.ctypes.data_as(_F32_P),
+                packed.pts_r.ctypes.data_as(_F32_P),
+                packed.prefix_len.ctypes.data_as(_F32_P),
+                packed.stroke_off.ctypes.data_as(_U32_P),
+                packed.stroke_rgba.ctypes.data_as(_U32_P),
+                packed.stroke_len.ctypes.data_as(_F32_P),
+                packed.num_strokes,
+                float(p),
+                0.0,
+                self._dirty_ptr,
+                self._num_dirty_words,
+                ctypes.byref(self._out_tx),
+                ctypes.byref(self._out_ty),
+                ctypes.byref(self._out_rgba),
+                ctypes.byref(self._out_has),
+            )
+            if self._out_has.value:
+                rgba = self._out_rgba.value
+                col = ((rgba & 0xFF) / 255.0, ((rgba >> 8) & 0xFF) / 255.0, ((rgba >> 16) & 0xFF) / 255.0)
+                return ("pen", (self._out_tx.value, self._out_ty.value, col))
+            return ("pen", None)
+
+        if kind == "hl":
+            x0, y_mid, w, h, col, seed = packed
+            sr = max(0, min(255, int(round(col[0] * 255.0))))
+            sg = max(0, min(255, int(round(col[1] * 255.0))))
+            sb = max(0, min(255, int(round(col[2] * 255.0))))
+            self._lib.inkflow_draw_highlighter(
+                dst_ptr,
+                self.W,
+                self.H,
+                float(x0),
+                float(y_mid),
+                float(w),
+                float(h),
+                float(p),
+                sr,
+                sg,
+                sb,
+                int(seed),
+                0.0,
+                self._dirty_ptr,
+                self._num_dirty_words,
+                ctypes.byref(self._out_tx),
+                ctypes.byref(self._out_ty),
+                ctypes.byref(self._out_has),
+            )
+            if self._out_has.value:
+                return ("hl", (self._out_tx.value, self._out_ty.value, col))
+            return ("hl", None)
+
+        if kind == "art":
+            tip = self._draw_art_native(dst_ptr, packed, p, mark_dirty=True)
+            return ("pen", tip)
+
+        return (None, None)
+
+    def render_frame(self, norm_t: float, offset_y: float = 0.0) -> Tuple[np.ndarray, bool]:
+        """Render frame at normalized scene time ``norm_t`` in [0, 1] using dirty-tile restore."""
+        norm_t = max(0.0, min(1.0, float(norm_t)))
+        if norm_t < self._last_t:
+            self.reset()
+        self._last_t = norm_t
+
+        # 1. Bake any newly completed items onto baked_buf (marking their tiles dirty so frame_buf syncs)
+        while self.baked_up_to < len(self.items) and norm_t >= self.items[self.baked_up_to][3]:
+            self._draw_packed_item(self._baked_ptr, self.baked_up_to, 1.0)
+            self.baked_up_to += 1
+
+        # 2. Restore ONLY dirty 64x64 tiles from baked_buf -> frame_buf (clears dirty_bits)
+        self._lib.inkflow_tile_restore(
+            self._frame_ptr,
+            self._baked_ptr,
+            self.W,
+            self.H,
+            self._dirty_ptr,
+            self._num_dirty_words,
+        )
+
+        # 3. Draw the single active item + pre-baked nib sprite onto frame_buf
+        is_drawing = False
+        if self.baked_up_to < len(self.items):
+            _, _, t0, t1 = self.items[self.baked_up_to]
+            if norm_t > t0:
+                p = min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
+                tool, tip = self._draw_packed_item(self._frame_ptr, self.baked_up_to, p)
+                if tip is not None and tool in ("pen", "hl"):
+                    is_drawing = True
+                    sprite = _bake_nib_sprite(tool, tip[2])
+                    dst_x = int(round(tip[0])) - sprite.anchor_x
+                    dst_y = int(round(tip[1])) - sprite.anchor_y
+                    self._lib.inkflow_blit_sprite(
+                        self._frame_ptr,
+                        self.W,
+                        self.H,
+                        sprite.bgra.ctypes.data_as(_U8_P),
+                        sprite.w,
+                        sprite.h,
+                        sprite.row_x0.ctypes.data_as(_I32_P),
+                        sprite.row_x1.ctypes.data_as(_I32_P),
+                        dst_x,
+                        dst_y,
+                        self._dirty_ptr,
+                        self._num_dirty_words,
+                    )
+
+        if self.viewport_h is not None:
+            y0 = int(round(max(0.0, min(float(self.H - self.viewport_h), offset_y))))
+            return self.frame_buf[y0 : y0 + self.viewport_h, :, :], is_drawing
+        return self.frame_buf, is_drawing
+
+    def render_png(self, out_path: Union[str, Path], norm_t: float = 1.0, offset_y: float = 0.0) -> Path:
+        """Render a single frame at ``norm_t`` directly to a PNG file (zero OpenCV required)."""
+        from PIL import Image
+
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        bgra, _ = self.render_frame(norm_t, offset_y=offset_y)
+        rgb = bgra[:, :, [2, 1, 0]]
+        Image.fromarray(rgb, mode="RGB").save(str(out))
+        return out
+
+    def render_gif(
+        self,
+        out_path: Union[str, Path],
+        fps: int = 20,
+        duration_s: float = 4.0,
+        hold_end_s: float = 1.2,
+        colors: int = 128,
+        offset_y_fn: Optional[Callable[[float], float]] = None,
+    ) -> Path:
+        """Render the full animated whiteboard sequence directly to an optimized looping GIF."""
+        from PIL import Image
+
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self.reset()
+        n_frames = max(2, int(round(fps * duration_s)))
+        frame_ms = int(round(1000 / fps))
+        pil_frames = []
+        durations = []
+
+        for i in range(n_frames):
+            t = i / (n_frames - 1)
+            oy = offset_y_fn(t) if offset_y_fn is not None else 0.0
+            bgra, _ = self.render_frame(t, offset_y=oy)
+            rgb = bgra[:, :, [2, 1, 0]]
+            pil_frames.append(Image.fromarray(rgb, mode="RGB"))
+            durations.append(frame_ms)
+
+        if hold_end_s > 0:
+            durations[-1] = int(round(hold_end_s * 1000))
+
+        palette_img = pil_frames[-1].quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
+        quantized = [f.quantize(palette=palette_img, dither=Image.Dither.NONE) for f in pil_frames]
+        quantized[0].save(
+            str(out),
+            save_all=True,
+            append_images=quantized[1:],
+            duration=durations,
+            loop=0,
+            optimize=True,
+        )
+        return out
+
+    def render_mp4(
+        self,
+        out_path: Union[str, Path],
+        fps: int = 30,
+        duration_s: float = 5.0,
+        hold_end_s: float = 1.0,
+        crf: int = 18,
+        audio_path: Optional[Union[str, Path]] = None,
+        offset_y_fn: Optional[Callable[[float], float]] = None,
+    ) -> Path:
+        """Stream frames directly to ffmpeg to encode an H.264 MP4 (optionally muxing an audio track)."""
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self.reset()
+        out_h = self.viewport_h if self.viewport_h is not None else self.H
+        n_draw = max(2, int(round(fps * duration_s)))
+        n_hold = max(0, int(round(fps * hold_end_s)))
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-pix_fmt", "bgra",
+            "-s", f"{self.W}x{out_h}",
+            "-r", str(fps),
+            "-i", "-",
+        ]
+        if audio_path is not None:
+            cmd.extend(["-i", str(audio_path)])
+        cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)])
+        if audio_path is not None:
+            cmd.extend(["-c:a", "aac", "-shortest"])
+        cmd.append(str(out))
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert proc.stdin is not None
+        last_bytes = b""
+        for i in range(n_draw):
+            t = i / (n_draw - 1)
+            oy = offset_y_fn(t) if offset_y_fn is not None else 0.0
+            bgra, _ = self.render_frame(t, offset_y=oy)
+            last_bytes = np.ascontiguousarray(bgra).tobytes()
+            proc.stdin.write(last_bytes)
+        for _ in range(n_hold):
+            proc.stdin.write(last_bytes)
+        proc.stdin.close()
+        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"ffmpeg exited with code {rc}: {stderr}")
+        return out

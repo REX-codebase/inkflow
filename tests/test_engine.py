@@ -196,5 +196,61 @@ class TestInkFlowEngine(unittest.TestCase):
             self.assertTrue(os.path.exists(gif_path) and os.path.getsize(gif_path) > 1000)
 
 
+
+    def test_native_renderer_parity_backwards_seek_and_panning(self):
+        from inkflow import (
+            NativeWhiteboardScene,
+            create_notebook_paper_native,
+            native_available,
+            HL_YELLOW,
+            ROYAL,
+        )
+
+        self.assertTrue(native_available())
+
+        W, H = 640, 360
+        paper_native = create_notebook_paper_native(W, H, ruled=True, seed=42)
+        self.assertEqual(paper_native.shape, (H, W, 4))
+        self.assertEqual(paper_native.dtype, np.uint8)
+        self.assertTrue(np.all(paper_native[:, :, 3] == 255))
+
+        _, paper_shared = create_notebook_paper_surface(W, H, ruled=True, seed=42)
+        eq, eq_w, _ = build_mathjax_strokes(
+            r"\boxed{E = mc^2} + \frac{1}{2}mv^2", x=60, y=140, size=28, color=ROYAL
+        )
+        items = schedule_sequential([
+            ("hl", (56, 154, eq_w + 12, 34, HL_YELLOW, 3), 0.5),
+            ("strokes", eq, 1.5),
+        ])
+
+        sc_cairo = IncrementalWhiteboardScene(paper_shared, items, W=W, H=H, backend="cairo")
+        sc_native = IncrementalWhiteboardScene(paper_shared, items, W=W, H=H, backend="native")
+        self.assertEqual(sc_cairo.backend, "cairo")
+        self.assertEqual(sc_native.backend, "native")
+
+        for t in (0.45, 1.0):
+            fc, dc = sc_cairo.render_frame(t)
+            fn, dn = sc_native.render_frame(t)
+            self.assertEqual(dc, dn)
+            mean_diff = np.abs(fc[:, :, :3].astype(np.float32) - fn[:, :, :3].astype(np.float32)).mean()
+            self.assertLess(mean_diff, 1.0)
+
+        # Bit-exact backwards seek on NativeWhiteboardScene
+        sc_seek = NativeWhiteboardScene(paper_shared, items, W=W, H=H)
+        f_mid_fresh = sc_seek.render_frame(0.55)[0].copy()
+        sc_seek.render_frame(0.95)
+        f_mid_back = sc_seek.render_frame(0.55)[0].copy()
+        self.assertTrue(np.array_equal(f_mid_fresh, f_mid_back))
+
+        # Scrollable viewport_h panning + PNG/GIF export
+        sc_pan = IncrementalWhiteboardScene(paper_native, items, W=W, H=H, viewport_h=200, backend="native")
+        crop, _ = sc_pan.render_frame(0.8, offset_y=60.0)
+        self.assertEqual(crop.shape, (200, W, 4))
+        with tempfile.TemporaryDirectory() as tmp:
+            out_png = sc_pan.render_png(os.path.join(tmp, "nat.png"), norm_t=1.0, offset_y=40.0)
+            out_gif = sc_pan.render_gif(os.path.join(tmp, "nat.gif"), fps=8, duration_s=0.4, hold_end_s=0.1)
+            self.assertTrue(out_png.exists() and out_png.stat().st_size > 1000)
+            self.assertTrue(out_gif.exists() and out_gif.stat().st_size > 1000)
+
 if __name__ == "__main__":
     unittest.main()
