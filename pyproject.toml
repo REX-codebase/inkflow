@@ -3,14 +3,28 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "inkflow"
+name = "Inkflowpy"
 version = "0.5.0"
-description = "Stroke-by-stroke hand-drawn editorial whiteboard & MathJax animation engine."
+description = "Stroke-by-stroke hand-drawn editorial whiteboard, MathJax, chemistry & 2.5D paper-illusion animation engine with a 5,000+ fps C11 native renderer."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 authors = [
     { name = "Agrim Sharma" }
+]
+keywords = ["whiteboard", "animation", "mathjax", "chemistry", "handwriting", "cairo", "video", "2.5d"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Multimedia :: Video",
 ]
 dependencies = [
     "numpy>=1.24",
@@ -23,6 +37,11 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/REX-codebase/inkflow"
+Repository = "https://github.com/REX-codebase/inkflow"
+Issues = "https://github.com/REX-codebase/inkflow/issues"
 
 [project.scripts]
 inkflow = "inkflow.cli:main"

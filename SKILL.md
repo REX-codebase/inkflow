@@ -17,7 +17,7 @@ Before writing a scene script, verify `inkflow` is importable in Python. If it i
 
 ```bash
 python3 -c "import inkflow; print(inkflow.__version__)" 2>/dev/null || \
-  pip install "git+https://github.com/REX-codebase/inkflow.git"
+  pip install Inkflowpy
 ```
 
 Confirm required runtime tools depending on output format:

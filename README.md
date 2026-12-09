@@ -203,6 +203,12 @@ src/inkflow/
 ## Quickstart, Demos & Tests
 
 ```bash
+pip install Inkflowpy
+```
+
+Or install from source:
+
+```bash
 git clone https://github.com/REX-codebase/inkflow.git
 cd inkflow
 pip install -e ".[dev]"
