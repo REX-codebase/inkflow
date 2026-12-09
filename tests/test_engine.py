@@ -442,9 +442,11 @@ class TestInkFlowEngine(unittest.TestCase):
         story.entries[2].hold_end_s = 0.1
 
         with tempfile.TemporaryDirectory() as tmp:
-            mp4_out = story.render_mp4(os.path.join(tmp, "story.mp4"), fps=12)
+            import shutil
+            if shutil.which("ffmpeg"):
+                mp4_out = story.render_mp4(os.path.join(tmp, "story.mp4"), fps=12)
+                self.assertTrue(mp4_out.exists() and mp4_out.stat().st_size > 2000)
             gif_out = story.render_gif(os.path.join(tmp, "story.gif"), fps=8)
-            self.assertTrue(mp4_out.exists() and mp4_out.stat().st_size > 2000)
             self.assertTrue(gif_out.exists() and gif_out.stat().st_size > 2000)
 
 if __name__ == "__main__":
