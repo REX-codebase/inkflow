@@ -73,6 +73,7 @@ from .paper3d import (
     vellum_slice_items,
     origami_popup_basis_items,
     depth_aperture_items,
+    fast_pass_mesh_items,
 )
 
 from .layout import (
@@ -113,7 +114,36 @@ from .webpage import (
     RoastCanvas,
 )
 
-__version__ = "0.7.0"
+from .voice import (
+    VoiceProfile,
+    VoiceSegment,
+    VoiceoverTracker,
+    VoiceService,
+    SilentTTSService,
+    FileAudioService,
+    EdgeTTSService,
+    ChatterboxService,
+    VoiceClonnxService,
+    VoiceTrack,
+    parse_bookmarks,
+    analyze_voice_clips,
+    resolve_voice_service,
+)
+from .papermap import (
+    PaperMap3D,
+    build_arc_3d_items,
+    build_map_pin_items,
+    build_popup_landmark_items,
+)
+from .story import (
+    build_actor_items,
+    build_timeline_items,
+    build_balance_scale_items,
+    build_wax_treaty_items,
+    StoryCanvas,
+)
+
+__version__ = "0.8.0"
 
 __all__ = [
     "INK",
@@ -198,4 +228,27 @@ __all__ = [
     "ingest_image",
     "WebpageCanvas",
     "RoastCanvas",
+    "fast_pass_mesh_items",
+    "VoiceProfile",
+    "VoiceSegment",
+    "VoiceoverTracker",
+    "VoiceService",
+    "SilentTTSService",
+    "FileAudioService",
+    "EdgeTTSService",
+    "ChatterboxService",
+    "VoiceClonnxService",
+    "VoiceTrack",
+    "parse_bookmarks",
+    "analyze_voice_clips",
+    "resolve_voice_service",
+    "PaperMap3D",
+    "build_arc_3d_items",
+    "build_map_pin_items",
+    "build_popup_landmark_items",
+    "build_actor_items",
+    "build_timeline_items",
+    "build_balance_scale_items",
+    "build_wax_treaty_items",
+    "StoryCanvas",
 ]

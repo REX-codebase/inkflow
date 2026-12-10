@@ -529,5 +529,57 @@ class TestInkFlowEngine(unittest.TestCase):
                 mp4_9 = roast.render_mp4(os.path.join(tmp, "roast_9x16.mp4"), fps=10, hold_end_s=0.2, speed=2.0)
                 self.assertTrue(mp4_9.exists() and mp4_9.stat().st_size > 5000)
 
+
+    def test_v08_voice_bookmarks_papermap_and_story_canvas(self):
+        import tempfile
+        from pathlib import Path
+        from inkflow import (
+            PaperMap3D,
+            StoryCanvas,
+            VoiceProfile,
+            fast_pass_mesh_items,
+            horizon_surface_items,
+            parse_bookmarks,
+            Camera25D,
+        )
+
+        clean, marks = parse_bookmarks("Watch <bookmark mark='A'/> India <bookmark mark='B'/> rise!")
+        self.assertEqual(clean, "Watch India rise!")
+        self.assertEqual([m[0] for m in marks], ["A", "B"])
+
+        # Fast-pass Paper3D mesh pacing accelerates dense wireframes
+        cam = Camera25D(cx=600, cy=500, scale=90)
+        raw_3d = horizon_surface_items(lambda x, z: 0.2 * (x * x + z * z), cam)
+        fast_3d = fast_pass_mesh_items(raw_3d, mesh_speedup=4.0)
+        self.assertEqual(len(raw_3d), len(fast_3d))
+        self.assertLessEqual(sum(w for _, _, w in fast_3d), sum(w for _, _, w in raw_3d))
+
+        # PaperMap3D + StoryCanvas with voiceover() & Active Focus Camera
+        with tempfile.TemporaryDirectory() as tmp:
+            story = StoryCanvas(voice="silent", active_camera=True, seed=7)
+            with story.voiceover("In 1757 <bookmark mark='A'/> Bengal changed history.", mood="hype_story") as tr:
+                self.assertGreater(tr.duration, 0.5)
+                self.assertIn("A", tr.bookmarks)
+                story.title("1757: Bengal", subtitle="InkFlow v0.8 StoryCanvas")
+                story.map3d("india", cx=560, cy=560, scale=300)
+                story.map_pin("india", "bengal", label="Bengal")
+                story.arc_3d("india", "delhi", "bengal")
+            story.popup("ship", cx=1320, cy=480, label="East India Ship")
+            story.actor("scheming", cx=1580, cy=500, speech="Phase 2...")
+            story.timeline([("1757", "Plassey"), ("1857", "Revolt")], x0=1060, x1=1800, y=260)
+            story.wax_treaty("Treaty of 1757", subtitle="Secret Deal", cx=1420, cy=820)
+            story.reveal_full(hold_s=0.4)
+
+            png = Path(tmp) / "story.png"
+            story.render_png(png, norm_t=1.0)
+            self.assertTrue(png.exists() and png.stat().st_size > 20_000)
+
+            prof = VoiceProfile(speaker_id="test", moods={"explainer": {"f0_median_hz": 125.0}})
+            pjson = Path(tmp) / "prof.json"
+            prof.save(pjson)
+            loaded = VoiceProfile.load(pjson)
+            self.assertEqual(loaded.speaker_id, "test")
+
+
 if __name__ == "__main__":
     unittest.main()

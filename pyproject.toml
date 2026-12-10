@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "Inkflowpy"
-version = "0.7.0"
+version = "0.8.0"
 description = "Stroke-by-stroke hand-drawn editorial whiteboard, MathJax, chemistry & 2.5D paper-illusion animation engine with a 5,000+ fps C11 native renderer."
 readme = "README.md"
 license = { text = "MIT" }
@@ -36,6 +36,14 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+]
+voice = [
+    "edge-tts>=6.1",
+]
+voice-clone = [
+    "edge-tts>=6.1",
+    "voiceclonnx>=0.0.5a2",
+    "chatterbox-tts>=0.1",
 ]
 
 [project.urls]

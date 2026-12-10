@@ -815,3 +815,19 @@ def depth_aperture_items(
     items.append(("strokes", rim, 0.5))
 
     return items
+
+
+def fast_pass_mesh_items(
+    items: Sequence[SceneItemSpec],
+    mesh_speedup: float = 4.0,
+) -> List[SceneItemSpec]:
+    """SPEC-04 Fast-Pass Paper3D mesh pacing: accelerates dense wireframe stroke sweeps (~4x)
+    while preserving deliberate pen pacing on short callout labels and poly masks."""
+    out: List[SceneItemSpec] = []
+    factor = max(1.0, float(mesh_speedup))
+    for kind, payload, weight in items:
+        if kind == "strokes" and isinstance(payload, list) and len(payload) >= 12:
+            out.append((kind, payload, max(0.18, float(weight) / factor)))
+        else:
+            out.append((kind, payload, float(weight)))
+    return out

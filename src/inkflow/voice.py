@@ -1,0 +1,484 @@
+"""Voiceover synchronization, <bookmark/> timing, acoustic voice profiling, and pluggable TTS router (InkFlow v0.8.0, SPEC-01)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import re
+import subprocess
+import tempfile
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+_BOOKMARK_RE = re.compile(r"""<bookmark\s+mark=["']([^"']+)["']\s*/>""")
+
+
+def parse_bookmarks(text: str) -> Tuple[str, List[Tuple[str, float]]]:
+    """Strip ``<bookmark mark="A"/>`` tags and return ``(clean_text, [(mark, frac_pos), ...])``."""
+    marks: List[Tuple[str, int]] = []
+    clean_parts: List[str] = []
+    pos = 0
+    clean_len = 0
+    for m in _BOOKMARK_RE.finditer(text):
+        seg = text[pos : m.start()]
+        clean_parts.append(seg)
+        clean_len += len(seg)
+        marks.append((m.group(1), clean_len))
+        pos = m.end()
+    tail = text[pos:]
+    clean_parts.append(tail)
+    clean_len += len(tail)
+    clean = re.sub(r"\s+", " ", "".join(clean_parts)).strip()
+    total = max(1, clean_len)
+    return clean, [(name, min(0.98, max(0.02, offset / float(total)))) for name, offset in marks]
+
+
+def _wav_duration(path: Path) -> float:
+    with wave.open(str(path), "rb") as wf:
+        sr = wf.getframerate()
+        return wf.getnframes() / float(max(1, sr))
+
+
+def _write_silence_wav(path: Path, duration_s: float, sample_rate: int = 24000) -> Path:
+    n = max(1, int(round(duration_s * sample_rate)))
+    data = np.zeros(n, dtype=np.int16)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(data.tobytes())
+    return path
+
+
+def _normalize_to_wav(src: Path, dst: Path, sample_rate: int = 24000, t_start: Optional[float] = None, t_end: Optional[float] = None) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["ffmpeg", "-y"]
+    if t_start is not None:
+        cmd.extend(["-ss", str(t_start)])
+    if t_end is not None:
+        cmd.extend(["-to", str(t_end)])
+    cmd.extend(["-i", str(src), "-ac", "1", "-ar", str(sample_rate), str(dst)])
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return dst
+
+
+def _estimate_f0_autocorr(x: np.ndarray, sr: int, fmin: float = 75.0, fmax: float = 340.0) -> Tuple[np.ndarray, np.ndarray]:
+    frame_len = int(0.04 * sr)
+    hop = int(0.01 * sr)
+    min_lag = max(1, int(sr / fmax))
+    max_lag = max(min_lag + 1, int(sr / fmin))
+    f0s: List[float] = []
+    energies: List[float] = []
+    win = np.hanning(frame_len)
+    for start in range(0, max(0, len(x) - frame_len), hop):
+        seg = x[start : start + frame_len]
+        rms = float(np.sqrt(np.mean(seg * seg)) + 1e-9)
+        energies.append(rms)
+        if rms < 0.015:
+            continue
+        seg_w = (seg - np.mean(seg)) * win
+        ac = np.correlate(seg_w, seg_w, mode="full")[frame_len - 1 :]
+        if ac[0] <= 1e-9:
+            continue
+        ac /= ac[0]
+        sub = ac[min_lag : min(max_lag, len(ac))]
+        if len(sub) == 0:
+            continue
+        pk = int(np.argmax(sub))
+        if float(sub[pk]) > 0.42:
+            f0s.append(sr / float(min_lag + pk))
+    return np.asarray(f0s, dtype=np.float32), np.asarray(energies, dtype=np.float32)
+
+
+@dataclass
+class VoiceProfile:
+    """Acoustic voice profile mapping moods to reference clips and prosody parameters."""
+
+    speaker_id: str = "default"
+    sample_rate: int = 24000
+    moods: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    base_dir: Optional[str] = None
+
+    def ref_clip_for(self, mood: str = "explainer") -> Optional[Path]:
+        info = self.moods.get(mood) or (next(iter(self.moods.values())) if self.moods else None)
+        if not info:
+            return None
+        ref = info.get("clean_ref_wav") or info.get("ref_wav")
+        if not ref:
+            return None
+        p = Path(ref)
+        if not p.is_absolute() and self.base_dir:
+            p = Path(self.base_dir) / p
+        return p if p.exists() else None
+
+    def exaggeration_for(self, mood: str = "explainer") -> float:
+        info = self.moods.get(mood) or {}
+        return float(info.get("recommended_exaggeration", 0.55))
+
+    def save(self, path: Union[str, Path]) -> Path:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "speaker_id": self.speaker_id,
+            "sample_rate": self.sample_rate,
+            "moods": self.moods,
+        }
+        out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return out
+
+    @classmethod
+    def load(cls, path: Union[str, Path]) -> "VoiceProfile":
+        p = Path(path)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return cls(
+            speaker_id=str(data.get("speaker_id", "custom")),
+            sample_rate=int(data.get("sample_rate", 24000)),
+            moods=dict(data.get("moods", {})),
+            base_dir=str(p.parent),
+        )
+
+
+def analyze_voice_clips(
+    mood_clips: Dict[str, Union[str, Path]],
+    out_dir: Union[str, Path],
+    speaker_id: str = "custom",
+    sample_rate: int = 24000,
+) -> VoiceProfile:
+    """Clean, normalize, and extract F0 pitch, WPM, and pause cadence for a speaker's mood clips."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    default_exagg = {"explainer": 0.55, "laugh_roast": 0.85, "equation_calm": 0.35, "hype_story": 0.75}
+    moods: Dict[str, Dict[str, Any]] = {}
+
+    for mood, src_clip in mood_clips.items():
+        src = Path(src_clip)
+        clean_wav = out_path / f"{mood}_24k.wav"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(src),
+                "-af", "highpass=f=70,loudnorm=I=-16:TP=-1.5:LRA=11",
+                "-ac", "1", "-ar", str(sample_rate), str(clean_wav),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with wave.open(str(clean_wav), "rb") as wf:
+            raw = wf.readframes(wf.getnframes())
+            x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        dur = len(x) / float(sample_rate)
+        f0s, energies = _estimate_f0_autocorr(x, sample_rate)
+        moods[mood] = {
+            "source_file": src.name,
+            "clean_ref_wav": clean_wav.name,
+            "duration_s": round(dur, 2),
+            "f0_median_hz": round(float(np.median(f0s)), 1) if len(f0s) else 0.0,
+            "f0_range_p10_p90_hz": [
+                round(float(np.percentile(f0s, 10)), 1) if len(f0s) else 0.0,
+                round(float(np.percentile(f0s, 90)), 1) if len(f0s) else 0.0,
+            ],
+            "pause_ratio": round(float(np.mean(energies < 0.015)), 3) if len(energies) else 0.0,
+            "rms_dbfs": round(float(20.0 * np.log10(np.sqrt(np.mean(x * x)) + 1e-9)), 1),
+            "recommended_exaggeration": default_exagg.get(mood, 0.55),
+        }
+
+    prof = VoiceProfile(speaker_id=speaker_id, sample_rate=sample_rate, moods=moods, base_dir=str(out_path))
+    prof.save(out_path / f"{speaker_id}_voice_profile.json")
+    return prof
+
+
+@dataclass
+class VoiceSegment:
+    """Synthesized or recorded narration segment with exact duration and bookmark timestamps."""
+
+    text: str
+    wav_path: Path
+    duration_s: float
+    bookmarks: Dict[str, float] = field(default_factory=dict)  # mark -> offset seconds from segment start
+    mood: str = "explainer"
+
+
+class VoiceoverTracker:
+    """Manim-style tracker yielded by ``with canvas.voiceover(...) as tr:``."""
+
+    def __init__(self, segment: VoiceSegment) -> None:
+        self.segment = segment
+        self.duration: float = segment.duration_s
+        self.bookmarks: Dict[str, float] = dict(segment.bookmarks)
+        self._cursor_s: float = 0.0
+
+    def time_until_bookmark(self, mark: str, min_dur: float = 0.25) -> float:
+        target = self.bookmarks.get(mark, self.duration)
+        dt = max(min_dur, target - self._cursor_s)
+        self._cursor_s = min(self.duration, self._cursor_s + dt)
+        return dt
+
+    @property
+    def remaining_duration(self) -> float:
+        return max(0.25, self.duration - self._cursor_s)
+
+
+class VoiceService:
+    """Abstract base class for pluggable InkFlow TTS & recording backends."""
+
+    def synthesize(
+        self,
+        text: str,
+        out_wav: Path,
+        mood: str = "explainer",
+        audio_file: Optional[Union[str, Path]] = None,
+    ) -> VoiceSegment:
+        raise NotImplementedError
+
+
+class SilentTTSService(VoiceService):
+    """Deterministic WPM-timed silent audio backend for fast offline rendering & tests."""
+
+    def __init__(self, wpm: float = 135.0, sample_rate: int = 24000) -> None:
+        self.wpm = float(wpm)
+        self.sample_rate = int(sample_rate)
+
+    def synthesize(
+        self,
+        text: str,
+        out_wav: Path,
+        mood: str = "explainer",
+        audio_file: Optional[Union[str, Path]] = None,
+    ) -> VoiceSegment:
+        clean, mark_fracs = parse_bookmarks(text)
+        if audio_file is not None and Path(audio_file).exists():
+            _normalize_to_wav(Path(audio_file), out_wav, sample_rate=self.sample_rate)
+            dur = _wav_duration(out_wav)
+        else:
+            words = max(1, len(clean.split()))
+            dur = max(1.0, (words / self.wpm) * 60.0)
+            _write_silence_wav(out_wav, dur, sample_rate=self.sample_rate)
+        bms = {m: round(frac * dur, 3) for m, frac in mark_fracs}
+        return VoiceSegment(text=clean, wav_path=out_wav, duration_s=dur, bookmarks=bms, mood=mood)
+
+
+class FileAudioService(VoiceService):
+    """Uses pre-recorded human audio files (e.g. your cleaned studio clips) with bookmark alignment."""
+
+    def __init__(self, sample_rate: int = 24000, fallback_wpm: float = 125.0) -> None:
+        self.sample_rate = int(sample_rate)
+        self._fallback = SilentTTSService(wpm=fallback_wpm, sample_rate=sample_rate)
+
+    def synthesize(
+        self,
+        text: str,
+        out_wav: Path,
+        mood: str = "explainer",
+        audio_file: Optional[Union[str, Path]] = None,
+    ) -> VoiceSegment:
+        if audio_file is None or not Path(audio_file).exists():
+            return self._fallback.synthesize(text, out_wav, mood=mood)
+        clean, mark_fracs = parse_bookmarks(text)
+        _normalize_to_wav(Path(audio_file), out_wav, sample_rate=self.sample_rate)
+        dur = _wav_duration(out_wav)
+        bms = {m: round(frac * dur, 3) for m, frac in mark_fracs}
+        return VoiceSegment(text=clean, wav_path=out_wav, duration_s=dur, bookmarks=bms, mood=mood)
+
+
+class EdgeTTSService(VoiceService):
+    """Zero-key Microsoft Neural TTS backend via ``edge-tts`` (falls back gracefully if unavailable)."""
+
+    def __init__(self, voice: str = "en-US-AndrewNeural", rate: str = "+0%", sample_rate: int = 24000) -> None:
+        self.voice = voice
+        self.rate = rate
+        self.sample_rate = int(sample_rate)
+        self._fallback = SilentTTSService(wpm=145.0, sample_rate=sample_rate)
+
+    def synthesize(
+        self,
+        text: str,
+        out_wav: Path,
+        mood: str = "explainer",
+        audio_file: Optional[Union[str, Path]] = None,
+    ) -> VoiceSegment:
+        if audio_file is not None and Path(audio_file).exists():
+            return FileAudioService(sample_rate=self.sample_rate).synthesize(text, out_wav, mood=mood, audio_file=audio_file)
+        clean, mark_fracs = parse_bookmarks(text)
+        try:
+            import edge_tts  # type: ignore
+
+            mp3_tmp = out_wav.with_suffix(".mp3")
+            out_wav.parent.mkdir(parents=True, exist_ok=True)
+
+            async def _run() -> None:
+                comm = edge_tts.Communicate(clean, voice=self.voice, rate=self.rate)
+                await comm.save(str(mp3_tmp))
+
+            asyncio.run(_run())
+            _normalize_to_wav(mp3_tmp, out_wav, sample_rate=self.sample_rate)
+            mp3_tmp.unlink(missing_ok=True)
+            dur = _wav_duration(out_wav)
+            bms = {m: round(frac * dur, 3) for m, frac in mark_fracs}
+            return VoiceSegment(text=clean, wav_path=out_wav, duration_s=dur, bookmarks=bms, mood=mood)
+        except Exception:
+            return self._fallback.synthesize(text, out_wav, mood=mood)
+
+
+class ChatterboxService(VoiceService):
+    """Optional zero-shot voice-cloning backend powered by MIT ``chatterbox-tts`` + ``VoiceProfile``."""
+
+    def __init__(
+        self,
+        profile: Union[VoiceProfile, str, Path],
+        device: str = "cpu",
+        nano: bool = True,
+        sample_rate: int = 24000,
+    ) -> None:
+        self.profile = VoiceProfile.load(profile) if isinstance(profile, (str, Path)) else profile
+        self.device = device
+        self.nano = nano
+        self.sample_rate = int(sample_rate)
+        self._model: Any = None
+        self._fallback = FileAudioService(sample_rate=sample_rate)
+
+    def synthesize(
+        self,
+        text: str,
+        out_wav: Path,
+        mood: str = "explainer",
+        audio_file: Optional[Union[str, Path]] = None,
+    ) -> VoiceSegment:
+        if audio_file is not None and Path(audio_file).exists():
+            return self._fallback.synthesize(text, out_wav, mood=mood, audio_file=audio_file)
+        clean, mark_fracs = parse_bookmarks(text)
+        ref_clip = self.profile.ref_clip_for(mood)
+        try:
+            import torchaudio as ta  # type: ignore
+            from chatterbox.tts_turbo import ChatterboxTurboTTS  # type: ignore
+
+            if self._model is None:
+                self._model = ChatterboxTurboTTS.from_pretrained(device=self.device, nano=self.nano)
+            kwargs: Dict[str, Any] = {"exaggeration": self.profile.exaggeration_for(mood)}
+            if ref_clip is not None:
+                kwargs["audio_prompt_path"] = str(ref_clip)
+            wav_tensor = self._model.generate(clean, **kwargs)
+            raw_tmp = out_wav.with_suffix(".raw.wav")
+            out_wav.parent.mkdir(parents=True, exist_ok=True)
+            ta.save(str(raw_tmp), wav_tensor, self._model.sr)
+            _normalize_to_wav(raw_tmp, out_wav, sample_rate=self.sample_rate)
+            raw_tmp.unlink(missing_ok=True)
+            dur = _wav_duration(out_wav)
+            bms = {m: round(frac * dur, 3) for m, frac in mark_fracs}
+            return VoiceSegment(text=clean, wav_path=out_wav, duration_s=dur, bookmarks=bms, mood=mood)
+        except Exception:
+            return self._fallback.synthesize(text, out_wav, mood=mood)
+
+
+class VoiceClonnxService(VoiceService):
+    """Pure-ONNX CPU zero-shot voice-cloning pipeline (EdgeTTS/base TTS -> voiceclonnx OpenVoice/Chatterbox)."""
+
+    def __init__(
+        self,
+        profile: Union[VoiceProfile, str, Path],
+        engine: str = "openvoice",
+        base_voice: str = "en-IN-PrabhatNeural",
+        rate: str = "-12%",
+        sample_rate: int = 24000,
+    ) -> None:
+        self.profile = VoiceProfile.load(profile) if isinstance(profile, (str, Path)) else profile
+        self.engine = engine
+        self.sample_rate = int(sample_rate)
+        self._base = EdgeTTSService(voice=base_voice, rate=rate, sample_rate=sample_rate)
+        self._cloner: Any = None
+
+    def synthesize(
+        self,
+        text: str,
+        out_wav: Path,
+        mood: str = "explainer",
+        audio_file: Optional[Union[str, Path]] = None,
+    ) -> VoiceSegment:
+        if audio_file is not None and Path(audio_file).exists():
+            return FileAudioService(sample_rate=self.sample_rate).synthesize(text, out_wav, mood=mood, audio_file=audio_file)
+        base_wav = out_wav.with_suffix(".base.wav")
+        seg = self._base.synthesize(text, base_wav, mood=mood)
+        ref_clip = self.profile.ref_clip_for(mood)
+        if ref_clip is None:
+            base_wav.replace(out_wav)
+            return VoiceSegment(text=seg.text, wav_path=out_wav, duration_s=seg.duration_s, bookmarks=seg.bookmarks, mood=mood)
+        try:
+            from voiceclonnx import VoiceCloner  # type: ignore
+
+            if self._cloner is None:
+                self._cloner = VoiceCloner(engine=self.engine)
+            raw_cloned = out_wav.with_suffix(".cloned.wav")
+            self._cloner.clone_voice(str(base_wav), str(ref_clip), str(raw_cloned))
+            _normalize_to_wav(raw_cloned, out_wav, sample_rate=self.sample_rate)
+            raw_cloned.unlink(missing_ok=True)
+            base_wav.unlink(missing_ok=True)
+            dur = _wav_duration(out_wav)
+            return VoiceSegment(text=seg.text, wav_path=out_wav, duration_s=dur, bookmarks=seg.bookmarks, mood=mood)
+        except Exception:
+            base_wav.replace(out_wav)
+            return VoiceSegment(text=seg.text, wav_path=out_wav, duration_s=seg.duration_s, bookmarks=seg.bookmarks, mood=mood)
+
+
+def resolve_voice_service(voice: Optional[Union[str, VoiceService, VoiceProfile]] = None) -> VoiceService:
+    """Resolve a user-friendly string/profile into a concrete ``VoiceService``."""
+    if isinstance(voice, VoiceService):
+        return voice
+    if isinstance(voice, VoiceProfile):
+        return ChatterboxService(voice)
+    if voice is None or voice == "silent":
+        return SilentTTSService()
+    v = str(voice).strip()
+    if v.lower() == "edge":
+        return EdgeTTSService()
+    if v.lower() == "file":
+        return FileAudioService()
+    if v.endswith(".json") and Path(v).exists():
+        return ChatterboxService(VoiceProfile.load(v))
+    return EdgeTTSService(voice=v if "-" in v else "en-US-AndrewNeural")
+
+
+class VoiceTrack:
+    """Composites timed ``VoiceSegment`` clips onto a single master 24kHz WAV timeline."""
+
+    def __init__(self, sample_rate: int = 24000) -> None:
+        self.sample_rate = int(sample_rate)
+        self.events: List[Tuple[float, Path]] = []
+
+    def add(self, start_s: float, wav_path: Path) -> None:
+        self.events.append((max(0.0, float(start_s)), Path(wav_path)))
+
+    def render_wav(self, out_path: Union[str, Path], total_duration_s: float) -> Path:
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        n_total = max(1, int(math.ceil(total_duration_s * self.sample_rate)))
+        mix = np.zeros(n_total, dtype=np.float32)
+        for start_s, wp in self.events:
+            if not wp.exists():
+                continue
+            with wave.open(str(wp), "rb") as wf:
+                sr = wf.getframerate()
+                raw = wf.readframes(wf.getnframes())
+                seg = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            if sr != self.sample_rate and len(seg) > 1:
+                new_n = max(1, int(round(len(seg) * self.sample_rate / float(sr))))
+                seg = np.interp(np.linspace(0, len(seg) - 1, new_n), np.arange(len(seg)), seg).astype(np.float32)
+            i0 = int(round(start_s * self.sample_rate))
+            if i0 >= n_total:
+                continue
+            i1 = min(n_total, i0 + len(seg))
+            mix[i0:i1] += seg[: i1 - i0]
+        peak = float(np.max(np.abs(mix))) if len(mix) else 1.0
+        if peak > 0.95:
+            mix = mix * (0.95 / peak)
+        pcm = np.clip(mix * 32767.0, -32768, 32767).astype(np.int16)
+        with wave.open(str(out), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(self.sample_rate)
+            wf.writeframes(pcm.tobytes())
+        return out
