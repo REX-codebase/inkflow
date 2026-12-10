@@ -1,5 +1,7 @@
 # InkFlow
 
+> Current release: 0.7.0. The package is published as `Inkflowpy` on PyPI.
+
 > Stroke-by-stroke hand-drawn editorial whiteboard, MathJax, and organic chemistry animation engine built in Python on Cairo and NumPy.
 
 ## Documentation
@@ -8,7 +10,8 @@
 - [SKILL.md](SKILL.md): Installable director-grade AI agent skill (storyboard, deterministic layout, audio-first MP4 sync, visual QA gate).
 - [AGENTS.md](AGENTS.md): Concise operational contract, commands, and non-negotiable invariants for AI coding agents.
 - [Agent Playbook](docs/AGENT_PLAYBOOK.md): Complete deterministic API reference, exact supported vs. unsupported LaTeX grammar, layout formulas, copy-paste templates, and self-verification loop for AI agents.
-- [Human Guide](docs/HUMAN_GUIDE.md): Deep engineering guide covering the single-stroke mental model, tutorials, scrollable narrated MP4 workflows, and Cairo baking internals.
+- [Human Guide](docs/HUMAN_GUIDE.md): Deep engineering guide covering the single-stroke mental model, document ingestion, phrase-indexed annotation, roast videos, narrated MP4 workflows, and Cairo baking internals.
+- [Changelog](CHANGELOG.md): Version history and the v0.7.0 feature set.
 
 ## Examples
 
@@ -16,3 +19,11 @@
 - [Aldol Mechanism](examples/aldol_mechanism.py): Organic chemistry mechanism with `\anchor`, `\updouble`, `\xrightleftharpoons`, `\boxed`, lone pairs, and curved electron-pushing arrows.
 - [Calculus & Rings](examples/calculus_and_rings.py): Fractions, integrals, Greek letters, and hand-sketched benzene ring with exterior Kekulé resonance arrows.
 - [1080p Benchmark](examples/benchmark.py): Measures procedural paper generation and 300-frame 1920x1080 incremental Cairo baking throughput.
+- [Roast Microsoft Demo](examples/roast_microsoft_demo.py): v0.7.0 webpage ingestion, phrase targeting, vertical roast layout, doodles, stamps, and procedural SFX.
+
+## v0.7.0 APIs
+
+- `ingest_html`, `ingest_url`, `ingest_pdf`, `ingest_image`: Convert source documents into BGRA stages and `TextSpanIndex` word boxes.
+- `WebpageCanvas`: Build 16:9 STEM annotation or 9:16 vertical document videos from phrase targets.
+- `RoastCanvas`: Add comedy-first doodles, stamps, zoom, shake, and procedural SFX.
+- CLI: `inkflow annotate SOURCE --script study.json` and `inkflow roast SOURCE --script roast.json`.

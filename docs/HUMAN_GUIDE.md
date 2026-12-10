@@ -141,6 +141,33 @@ items = schedule_sequential([
 
 Aspect ratio is preserved automatically (longest side scales to `size`).
 
+### 3.6 Annotating webpages, PDFs, and screenshots in v0.7.0
+
+InkFlow 0.7.0 can turn an external document into a phrase-addressable animation. The ingestion layer returns a BGRA document stage and a `TextSpanIndex`. The index keeps word boxes and resolves exact phrases, wrapped phrases, substrings, and close matches.
+
+```python
+from inkflow import WebpageCanvas, ingest_pdf
+
+stage, spans = ingest_pdf("paper.pdf", stage_w=1260, pages=[0, 1])
+canvas = WebpageCanvas(stage, spans, url_label="paper.pdf", aspect="16:9")
+canvas.highlight("energy conservation", note="Check the boundary condition", zoom=1.12)
+canvas.margin_math("energy conservation", r"E = mc^2", boxed=True)
+canvas.render_mp4("annotated.mp4", fps=30, voiceover="lesson.wav")
+```
+
+Use `ingest_html()` for an HTML string, `ingest_url()` for a live page, and `ingest_image()` for a screenshot. Browser rendering is preferred for HTML and URLs. HTML has a PIL fallback when Playwright is unavailable. PDF ingestion uses the PDF text layer; image ingestion can use Tesseract OCR when installed.
+
+`WebpageCanvas` supports `aspect="16:9"` for a browser/document stage beside a ruled note margin and `aspect="9:16"` for a vertical browser stage above a torn-paper note pad. `RoastCanvas` is the comedy preset. It enables procedural SFX by default and adds `rage_scribble()`, `doodle()`, `stamp()`, shake, and roast-oriented beat composition.
+
+The CLI accepts JSON beat scripts. A study script can use actions such as `highlight`, `circle`, `underline`, `strike`, `math`, `sticky_note`, `doodle`, and `stamp`. The commands are:
+
+```bash
+inkflow annotate paper.pdf --script study.json -o annotated.mp4
+inkflow roast https://example.com --script roast.json --aspect 9:16 -o roast.mp4
+```
+
+The v0.7.0 showcase in [`examples/roast_microsoft_demo.py`](../examples/roast_microsoft_demo.py) demonstrates ingestion, phrase targeting, vertical layout, doodles, stamps, SFX, zoom, shake, and voiceover-ready MP4 output.
+
 ---
 
 ## 4. MathJax & Chemistry Syntax Reference

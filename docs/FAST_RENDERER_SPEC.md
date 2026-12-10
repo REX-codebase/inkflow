@@ -1,12 +1,12 @@
 # InkFlow Fast Native Renderer — Zero-Error Engineering Specification
 
-> **Target**: A lightweight, self-contained native software renderer (`_inkflow_native`, pure C11 / Rust with zero `pycairo`, zero `opencv`, and zero external `ffmpeg` binary required) that ships inside the cloned repo and renders 1080p whiteboard frames at **3,000+ fps** (`< 0.35 ms/frame`) with pixel-accurate visual parity to InkFlow v0.3.
+> **Scope**: The native backend shipped in InkFlow v0.7.0 is a lightweight, self-contained C11 software renderer with automatic PyCairo fallback. It ships inside the cloned repository, renders 1080p whiteboard frames at **5,000+ fps** on the benchmark machine, and preserves pixel-level parity with the Cairo backend. MP4 export in the current Python pipeline continues to use an `ffmpeg` subprocess.
 
 ---
 
 ## 1. Performance Budget & Bottleneck Analysis
 
-| Stage | Current v0.3 (`pycairo` + NumPy) | Native Target (`_inkflow_native`) | Speedup Mechanism |
+| Stage | Current v0.7 (`pycairo` + NumPy) | Native Target (`_inkflow_native`) | Speedup Mechanism |
 | :--- | :--- | :--- | :--- |
 | Full-frame restore per frame | `np.copyto` **8.3 MB/frame** (~0.6 ms) | Restore **dirty 64×64 tiles only** (**2–8 tiles = 32–128 KB/frame**, ~0.01 ms) | 64×64 tile dirty bitmask (`uint64_t dirty[8]` for 510 tiles) |
 | Active stroke rasterization | Python loop + Cairo `push_group` + `stroke()` per Catmull-Rom segment | Single-pass **Analytic Tapered Capsule SDF** over tight bbox in C/SIMD | `cov_buf[p] = max(cov_buf[p], cov)` eliminates joint dots with zero offscreen surface alloc |
@@ -35,7 +35,7 @@ typedef struct {
 } PackedStrokeBatch;
 ```
 
-### Exact Precomputed Pressure-Tapered Radius Formula (Parity with v0.3)
+### Exact Precomputed Pressure-Tapered Radius Formula (Parity with v0.7)
 For segment `i -> i+1` of stroke `s` with `base_width` and total arc length `slen`:
 ```c
 float dx = x[i+1] - x[i];

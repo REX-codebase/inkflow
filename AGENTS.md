@@ -15,7 +15,11 @@ src/inkflow/
 ├── mathjax.py         # Recursive-descent MathJax parser, Anchor, BBox, measure_mathjax_bbox, build_mathjax_strokes
 ├── surface.py         # create_notebook_paper_surface, highlighters, calligraphic brush, nibs, TracedWatercolorArt
 ├── scene.py           # schedule_sequential, IncrementalWhiteboardScene (auto native/cairo, frame/PNG/GIF/MP4/pan/audio)
-├── cli.py             # `inkflow render` and `inkflow benchmark` CLI
+├── cli.py             # `inkflow render`, `benchmark`, `annotate` and `roast` CLI
+├── ingest.py          # HTML, URL, PDF and image ingestion + TextSpanIndex
+├── webpage.py         # WebpageCanvas and RoastCanvas document timelines
+├── doodles.py         # Doodles, stamps, sticky notes and verdict marks
+├── roast_audio.py     # Procedural SFX and frame-locked audio tracks
 └── sketch_core.py     # Backwards-compatible re-export shim (do not add new logic here)
 ```
 
@@ -25,7 +29,7 @@ For full exact API signatures, supported vs. unsupported LaTeX grammar, determin
 
 ```bash
 # Run unit test suite (must pass 100% before finishing)
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+PYTHONPATH=src python3 -m pytest -q
 
 # Run CLI smoke test
 PYTHONPATH=src python3 -m inkflow.cli render '\sqrt{a^2 + b^2} = c' -o /tmp/smoke.png --highlight
@@ -33,6 +37,10 @@ PYTHONPATH=src python3 -m inkflow.cli render '\sqrt{a^2 + b^2} = c' -o /tmp/smok
 # Run Cairo vs. Native C11 1080p benchmark & pixel-parity proof
 PYTHONPATH=src python3 examples/benchmark.py
 PYTHONPATH=src python3 examples/verify_native_proof.py
+
+# v0.7.0 document workflow examples (replace sources/scripts with real files)
+PYTHONPATH=src python3 -m inkflow.cli annotate paper.pdf --script study.json -o annotated.mp4
+PYTHONPATH=src python3 -m inkflow.cli roast https://example.com --script roast.json --aspect 9:16 -o roast.mp4
 ```
 
 ## Non-Negotiable Rules for Agents

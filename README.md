@@ -14,6 +14,23 @@
 
 Standard LaTeX-to-SVG tools give you glyph *outlines*—great for static slides, awful for handwriting animation. InkFlow ships a single-stroke vector font (mixed-case, digits, Greek, calculus, and chemistry symbols), a lightweight recursive-descent MathJax/chemistry layout parser, a strictly sequential single-pen scheduler, and a self-compiling zero-dependency C11 software rasterizer (`inkflow_core.c`) that builds automatically on first import when a C compiler is present—rendering 1080p frames at **5,000+ fps** (~9× faster than PyCairo) with sub-pixel parity.
 
+## v0.7.0: documents become explainable videos
+
+InkFlow 0.7.0 adds a source-to-video layer for webpages, HTML, PDFs, and screenshots. The ingestion helpers render a document and retain word-level `TextSpan` boxes, so `TextSpanIndex` can find exact, wrapped, substring, or fuzzy phrase matches without hand-measured coordinates.
+
+`WebpageCanvas` turns those spans into 16:9 split-screen STEM explainers or 9:16 vertical videos. It supports highlights, circles, underlines, strikes, replacement text, margin MathJax, sticky notes, doodles, camera zooms, and optional voiceover. `RoastCanvas` provides the comedy preset with stamps, rage scribbles, procedural SFX, and frame-locked roast beats.
+
+```python
+from inkflow import RoastCanvas
+
+roast = RoastCanvas.from_url("https://example.com", aspect="9:16", sfx="auto")
+roast.rage_scribble("neuralese", replacement="just matrix floats", zoom=1.25)
+roast.stamp("COOKED", shake=True)
+roast.render_mp4("roast.mp4", fps=30, voiceover="voiceover.wav")
+```
+
+The same workflows are available from the CLI with `inkflow annotate SOURCE --script study.json` and `inkflow roast SOURCE --script roast.json`. See [`CHANGELOG.md`](CHANGELOG.md) and the [v0.7.0 release](https://github.com/REX-codebase/inkflow/releases/tag/v0.7.0) for the complete feature list.
+
 ---
 
 ## Live Python Demos
@@ -123,7 +140,7 @@ scene.render_gif("assets/demo-calculus-rings.gif", fps=16, duration_s=4.6)
 
 ---
 
-## Native C11 Tile+SDF Renderer (`v0.4.0`)
+## Native C11 Tile+SDF Renderer
 
 ```text
 MathJax / Text / Geometry
@@ -156,7 +173,7 @@ Run `python examples/verify_native_proof.py` or `python examples/benchmark.py` t
 - **Sub-pixel parity vs. PyCairo**: `mean_abs_diff = 0.072 / 255` at mid-frame (`t=0.55`, active fountain pen nib) and `0.086 / 255` at end-frame (`t=1.0`), `p99 = 1.0`.
 - **Memory safety (C11)**: Compiles cleanly with `-std=c11 -O3 -Wall -Wextra -Werror -Wpedantic` and passes AddressSanitizer + UndefinedBehaviorSanitizer (`-fsanitize=address,undefined`) with zero leaks, UB, or out-of-bounds accesses.
 - **Bit-exact backwards seek**: Seeking `render_frame(0.95)` → `render_frame(0.55)` produces a bit-for-bit identical frame to a fresh `render_frame(0.55)`.
-- **Fresh-clone auto-build**: Verified from a clean `git clone` with zero precompiled binaries — first import compiles `libinkflow_core.so` (`28 KB`) automatically and passes `10/10` unit tests.
+- **Fresh-clone auto-build**: Verified from a clean `git clone` with zero precompiled binaries — first import compiles `libinkflow_core.so` (`28 KB`) automatically and passes `17/17` unit tests.
 
 <div align="center">
   <img src="docs/native-parity-proof.png" alt="Native C11 Tile+SDF 1080p mid-frame proof with fountain pen nib, highlighter, chemistry, and physics" width="92%"/>
@@ -194,7 +211,11 @@ src/inkflow/
 ├── mathjax.py         # Recursive-descent MathJax/chemistry parser & exact measurer
 ├── surface.py         # PyCairo rag paper, chisel highlighter, calligraphic brush, nibs, TracedWatercolorArt
 ├── scene.py           # schedule_sequential() + IncrementalWhiteboardScene (auto native/cairo, frame/GIF/MP4/audio/pan)
-├── cli.py             # `inkflow render` & `inkflow benchmark` CLI
+├── cli.py             # `inkflow render`, `benchmark`, `annotate` & `roast` CLI
+├── ingest.py          # HTML, URL, PDF & image ingestion + TextSpanIndex
+├── webpage.py         # WebpageCanvas and RoastCanvas timeline engine
+├── doodles.py         # Reaction doodles, stamps, sticky notes & verdicts
+├── roast_audio.py     # Procedural SFX and frame-locked RoastAudioTrack
 └── sketch_core.py     # Backwards-compatible re-export shim
 ```
 
@@ -224,8 +245,8 @@ inkflow benchmark
 Run the full verification suite, benchmarks, proofs, and live Python demos:
 
 ```bash
-# Unit tests (10/10 covering MathJax, anchors, geometry, TracedWatercolorArt, CLI, native parity & backwards seek)
-python -m unittest discover -s tests -v
+# Unit tests (17/17 covering v0.7 ingestion, canvases, doodles, SFX, MathJax, native parity & backwards seek)
+python -m pytest -q
 
 # Reproducible Cairo vs. Native C11 benchmark + pixel-parity + backwards-seek proof
 python examples/verify_native_proof.py
@@ -248,6 +269,7 @@ python examples/calculus_and_rings.py
 | **AI Agent Skill** | [`SKILL.md`](SKILL.md) | Installable director-grade skill: 4-phase storyboard workflow, audio-first sync, zero-collision layout, and mandatory visual QA |
 | **AI Agents** | [`AGENTS.md`](AGENTS.md) | Root operational contract, verification commands, and non-negotiable invariants |
 | **AI Agents** | [`docs/AGENT_PLAYBOOK.md`](docs/AGENT_PLAYBOOK.md) | Exact API signatures, supported vs. unsupported LaTeX table, deterministic layout formulas, and copy-paste blueprints |
+| **Release history** | [`CHANGELOG.md`](CHANGELOG.md) | Version history and v0.7.0 feature notes |
 | **LLMs / Indexers** | [`llms.txt`](llms.txt) | Machine-readable repository index |
 
 ---

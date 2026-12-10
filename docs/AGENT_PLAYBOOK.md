@@ -1,6 +1,6 @@
 # InkFlow Agent Playbook
 
-Deterministic technical reference for AI agents generating InkFlow scenes, modifying the engine, or debugging layout/rendering issues. Every signature, default, and constraint below is verified against `inkflow v0.3.0`.
+Deterministic technical reference for AI agents generating InkFlow scenes, modifying the engine, or debugging layout/rendering issues. Every signature, default, and constraint below is verified against `inkflow v0.7.0`.
 
 ---
 
@@ -122,7 +122,49 @@ scene.render_mp4(out_path, fps=30, duration_s=5.0, hold_end_s=1.0, crf=18, audio
 
 ---
 
-## 2. Strict Supported vs. Unsupported LaTeX Grammar
+## 2. v0.7.0 Document and Video APIs
+
+### Ingestion and phrase lookup
+```python
+@dataclass(frozen=True)
+class TextSpan:
+    text: str; x0: float; y0: float; x1: float; y1: float
+    # Properties: .cx, .cy, .width, .height
+
+class TextSpanIndex:
+    def offset(self, dx: float = 0.0, dy: float = 0.0) -> "TextSpanIndex": ...
+    def find_phrase(self, phrase: str, occurrence: int = 1, min_fuzzy: float = 0.72) -> list[tuple[float, float, float, float]]: ...
+
+ingest_html(html, stage_w=1260, max_height=4200, use_browser=True) -> tuple[np.ndarray, TextSpanIndex]
+ingest_url(url, stage_w=1260, max_height=4200, timeout_ms=25000) -> tuple[np.ndarray, TextSpanIndex]
+ingest_pdf(pdf_path, stage_w=1260, pages=None, page_gap=20) -> tuple[np.ndarray, TextSpanIndex]
+ingest_image(img_path, stage_w=1260, ocr=True) -> tuple[np.ndarray, TextSpanIndex]
+```
+
+HTML and live URLs produce a document stage plus word boxes. PDF extraction uses the text layer. Image extraction optionally uses Tesseract OCR. All stages use BGRA arrays and phrase coordinates in stage pixels.
+
+### Webpage and roast canvases
+```python
+WebpageCanvas.from_html(html, url_label="https://example.com", aspect="16:9", use_browser=True)
+WebpageCanvas.from_url(url, aspect="16:9", timeout_ms=25000)
+WebpageCanvas.from_pdf(pdf_path, pages=None, aspect="16:9")
+WebpageCanvas.from_image(img_path, aspect="16:9", ocr=True)
+
+canvas.highlight(phrase, color=HL_YELLOW, note=None, occurrence=1, zoom=1.0, pause_s=0.0)
+canvas.circle(phrase, color=CRIMSON, note=None, occurrence=1, zoom=1.0, pause_s=0.0)
+canvas.strike(phrase, replacement=None, color=CRIMSON, note=None, occurrence=1, zoom=1.0, pause_s=0.0)
+canvas.rage_scribble(phrase, replacement=None, color=CRIMSON, note=None, occurrence=1, zoom=1.0, pause_s=0.0)
+canvas.margin_math(phrase, math_expr, color=ROYAL, boxed=True, occurrence=1)
+canvas.doodle(kind, target_phrase=None, level=0.96, label=None, text=None)
+canvas.stamp(text, target_phrase=None, color=CRIMSON, shake=False)
+canvas.render_mp4(path, fps=30, hold_end_s=0.9, crf=18, speed=1.0, voiceover=None)
+```
+
+`RoastCanvas` subclasses `WebpageCanvas` and enables procedural SFX by default. Use `apply_script(beats)` for JSON-compatible actions in the `annotate` and `roast` CLI commands. Valid source types are URLs, HTML files, PDFs, and images.
+
+---
+
+## 3. Strict Supported vs. Unsupported LaTeX Grammar
 
 ### Supported Structural Commands
 - Scripts: `_`, `^` (single char, `\cmd`, or `{...}`; adjacent `_` and `^` stack vertically)
@@ -149,7 +191,7 @@ scene.render_mp4(out_path, fps=30, duration_s=5.0, hold_end_s=1.0, crf=18, audio
 
 ---
 
-## 3. Deterministic Layout Formulas
+## 4. Deterministic Layout Formulas
 
 Never eyeball coordinates. Use these exact formulas:
 
@@ -184,7 +226,7 @@ Never eyeball coordinates. Use these exact formulas:
 
 ---
 
-## 4. Copy-Paste Blueprints
+## 5. Copy-Paste Blueprints
 
 ### Blueprint A: Auto-Fitted Single-Beat GIF
 ```python
@@ -232,7 +274,7 @@ scene.render_mp4("lesson.mp4", fps=30, duration_s=15.0, hold_end_s=2.0, audio_pa
 
 ---
 
-## 5. Self-Verification Loop for Agents
+## 6. Self-Verification Loop for Agents
 
 Before returning a generated script or media artifact to the user, run this 4-step check:
 
