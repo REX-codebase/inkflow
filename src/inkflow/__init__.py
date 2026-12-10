@@ -45,24 +45,47 @@ from .surface import (
     draw_chisel_highlighter_nib,
     draw_brush_strokes_progressive,
     draw_fountain_pen_nib,
+    TracedWatercolorArt,
+)
+from .native_backend import (
+    NativeWhiteboardScene,
+    PackedStrokeBatch,
+    create_notebook_paper_native,
+    native_available,
 )
 from .scene import (
-    IncrementalWhiteboardScene,
     schedule_sequential,
-    schedule_parallel,
+    schedule_by_speed,
+    IncrementalWhiteboardScene,
 )
-from .storyboard import Storyboard
-from .paper3d import Paper3DScene
-from .layout import NotebookCanvas
-from .native_backend import NativeInkflow
+from .paper3d import (
+    Camera25D,
+    dashed_stroke,
+    paper_knockout_poly,
+    hatch_polygon_strokes,
+    cube_mesh,
+    octahedron_mesh,
+    polyhedron_items,
+    compass_turntable_strokes,
+    horizon_surface_items,
+    cyclohexane_chair_atoms_bonds,
+    wedge_dash_molecule_items,
+    vellum_slice_items,
+    origami_popup_basis_items,
+    depth_aperture_items,
+)
 
-# v0.7.0 surface
-from .doodles import DoodleLibrary, doodle
-from .ingest import IngestPipeline
-from .roast_audio import RoastAudio, generate_roast_sfx
-from .webpage import WebpageCanvas, RoastCanvas
+from .layout import (
+    LayoutBox,
+    NotebookCanvas,
+)
+from .storyboard import (
+    Transition,
+    StoryboardEntry,
+    Storyboard,
+)
 
-__version__ = "0.7.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "INK",
@@ -78,42 +101,54 @@ __all__ = [
     "HL_BLUE",
     "HL_PINK",
     "HL_GREEN",
+    "GLYPHS",
+    "LATEX_SYMBOLS",
+    "Anchor",
+    "BBox",
     "catmull_rom_chain",
     "add_hand_wobble",
     "stroke_length",
+    "measure_line_width",
+    "measure_mathjax_bbox",
+    "measure_mathjax_width",
+    "build_handwriting_strokes",
+    "build_mathjax_strokes",
+    "schedule_sequential",
+    "schedule_by_speed",
     "curved_arrow_strokes",
     "lone_pair_strokes",
     "hand_box_strokes",
     "hand_underline_strokes",
     "hand_line_stroke",
     "hand_polygon_ring_strokes",
-    "GLYPHS",
-    "LATEX_SYMBOLS",
-    "measure_line_width",
-    "build_handwriting_strokes",
-    "Anchor",
-    "BBox",
-    "build_mathjax_strokes",
-    "measure_mathjax_bbox",
-    "measure_mathjax_width",
     "create_notebook_paper_surface",
+    "create_notebook_paper_native",
     "draw_organic_highlighter_progressive",
     "draw_chisel_highlighter_nib",
     "draw_brush_strokes_progressive",
     "draw_fountain_pen_nib",
+    "TracedWatercolorArt",
     "IncrementalWhiteboardScene",
-    "schedule_sequential",
-    "schedule_parallel",
-    "Storyboard",
-    "Paper3DScene",
+    "NativeWhiteboardScene",
+    "PackedStrokeBatch",
+    "native_available",
+    "Camera25D",
+    "dashed_stroke",
+    "paper_knockout_poly",
+    "hatch_polygon_strokes",
+    "cube_mesh",
+    "octahedron_mesh",
+    "polyhedron_items",
+    "compass_turntable_strokes",
+    "horizon_surface_items",
+    "cyclohexane_chair_atoms_bonds",
+    "wedge_dash_molecule_items",
+    "vellum_slice_items",
+    "origami_popup_basis_items",
+    "depth_aperture_items",
+    "LayoutBox",
     "NotebookCanvas",
-    "NativeInkflow",
-    "DoodleLibrary",
-    "doodle",
-    "IngestPipeline",
-    "RoastAudio",
-    "generate_roast_sfx",
-    "WebpageCanvas",
-    "RoastCanvas",
-    "__version__",
+    "Transition",
+    "StoryboardEntry",
+    "Storyboard",
 ]
