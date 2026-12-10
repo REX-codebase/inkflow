@@ -449,5 +449,85 @@ class TestInkFlowEngine(unittest.TestCase):
             gif_out = story.render_gif(os.path.join(tmp, "story.gif"), fps=8)
             self.assertTrue(gif_out.exists() and gif_out.stat().st_size > 2000)
 
+
+    def test_v07_doodles_stamps_and_procedural_sfx(self):
+        from inkflow import (
+            SFX,
+            RoastAudioTrack,
+            build_circle_loop_strokes,
+            build_curly_brace_strokes,
+            build_doodle_strokes,
+            build_rage_scribble_strokes,
+            build_stamp_strokes,
+            build_sticky_note_items,
+            build_verdict_strokes,
+            synthesize_sfx,
+        )
+
+        for kind in ("skull", "dumpster_fire", "clown", "bs_meter", "eyeroll", "speech_bubble"):
+            st = build_doodle_strokes(kind, cx=200, cy=200, size=120, level=0.98)
+            self.assertGreater(len(st), 1, msg=f"Doodle {kind} empty")
+
+        self.assertGreater(len(build_stamp_strokes("COOKED", 300, 300)), 8)
+        self.assertGreater(len(build_rage_scribble_strokes(100, 100, 300, 130)), 2)
+        self.assertEqual(len(build_circle_loop_strokes(100, 100, 260, 130)), 1)
+        self.assertEqual(len(build_curly_brace_strokes(400, 100, 260)), 1)
+        self.assertGreater(len(build_sticky_note_items("WHO FUNDED THIS??", 300, 300)), 1)
+        self.assertGreater(len(build_verdict_strokes(False, 200, 200, label="CAP")), 2)
+
+        track = RoastAudioTrack()
+        for idx, cue in enumerate((SFX.VINE_THUD, SFX.STAMP_SLAM, SFX.RAGE_SCRATCH, SFX.HIGHLIGHT_SWISH, SFX.BS_ALARM)):
+            wav = synthesize_sfx(cue)
+            self.assertGreater(len(wav), 4000)
+            self.assertFalse(np.isnan(wav).any())
+            track.add(0.2 * idx, cue)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = track.render_wav(os.path.join(tmp, "sfx.wav"), total_duration_s=2.0)
+            self.assertTrue(wav_path.exists() and wav_path.stat().st_size > 10000)
+
+    def test_v07_webpage_canvas_and_roast_canvas_dual_aspect(self):
+        import shutil
+        from inkflow import WebpageCanvas, RoastCanvas, TextSpan, TextSpanIndex
+
+        # Multi-line phrase snapping check
+        idx = TextSpanIndex([
+            TextSpan("AI", 50, 100, 80, 124),
+            TextSpan("agents", 90, 100, 160, 124),
+            TextSpan("speak", 50, 140, 110, 164),
+            TextSpan("neuralese", 120, 140, 220, 164),
+        ])
+        rects = idx.find_phrase("AI agents speak neuralese")
+        self.assertEqual(len(rects), 2, "Wrapped phrase must split into 2 line rects")
+
+        sample_html = """
+        <html><body>
+          <h1>AI safety cannot wait</h1>
+          <p>AI is slipping beyond our control while agents speak neuralese in secret.</p>
+          <p>The AI sector will not save itself without new cloud KYC rules.</p>
+        </body></html>
+        """
+
+        # Track A: STEM WebpageCanvas 16:9 (PIL fallback fast path)
+        stem = WebpageCanvas.from_html(sample_html, url_label="https://arxiv.org/abs/2612.0001", aspect="16:9", use_browser=False)
+        stem.highlight("slipping beyond our control", note="Check empirical evidence")
+        stem.margin_math("neuralese", r"\mathcal{O}(n^2) \gg \mathcal{O}(n)")
+        stem.curly_brace("The AI sector", note="Policy claim")
+
+        # Track B: RoastCanvas 9:16 Reels/Shorts mode with SFX, doodles, zoom & shake
+        roast = RoastCanvas.from_html(sample_html, url_label="https://blogs.microsoft.com", aspect="9:16", use_browser=False, sfx="auto")
+        roast.rage_scribble("neuralese", replacement="just matrix floats", zoom=1.25, pause_s=0.15)
+        roast.doodle("bs_meter", level=0.97, label="PR SPIN")
+        roast.stamp("COOKED", shake=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p16 = stem.render_png(os.path.join(tmp, "stem_16x9.png"), norm_t=1.0)
+            p9 = roast.render_png(os.path.join(tmp, "roast_9x16.png"), norm_t=1.0)
+            self.assertTrue(p16.exists() and p16.stat().st_size > 2000)
+            self.assertTrue(p9.exists() and p9.stat().st_size > 2000)
+            if shutil.which("ffmpeg"):
+                mp4_9 = roast.render_mp4(os.path.join(tmp, "roast_9x16.mp4"), fps=10, hold_end_s=0.2, speed=2.0)
+                self.assertTrue(mp4_9.exists() and mp4_9.stat().st_size > 5000)
+
 if __name__ == "__main__":
     unittest.main()

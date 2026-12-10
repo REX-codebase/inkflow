@@ -85,7 +85,35 @@ from .storyboard import (
     Storyboard,
 )
 
-__version__ = "0.6.0"
+from .doodles import (
+    build_circle_loop_strokes,
+    build_rage_scribble_strokes,
+    build_curly_brace_strokes,
+    build_stamp_strokes,
+    build_sticky_note_items,
+    build_doodle_strokes,
+    build_verdict_strokes,
+)
+from .roast_audio import (
+    SFX,
+    SFXEvent,
+    RoastAudioTrack,
+    synthesize_sfx,
+)
+from .ingest import (
+    TextSpan,
+    TextSpanIndex,
+    ingest_html,
+    ingest_url,
+    ingest_pdf,
+    ingest_image,
+)
+from .webpage import (
+    WebpageCanvas,
+    RoastCanvas,
+)
+
+__version__ = "0.7.0"
 
 __all__ = [
     "INK",
@@ -151,4 +179,23 @@ __all__ = [
     "Transition",
     "StoryboardEntry",
     "Storyboard",
+    "build_circle_loop_strokes",
+    "build_rage_scribble_strokes",
+    "build_curly_brace_strokes",
+    "build_stamp_strokes",
+    "build_sticky_note_items",
+    "build_doodle_strokes",
+    "build_verdict_strokes",
+    "SFX",
+    "SFXEvent",
+    "RoastAudioTrack",
+    "synthesize_sfx",
+    "TextSpan",
+    "TextSpanIndex",
+    "ingest_html",
+    "ingest_url",
+    "ingest_pdf",
+    "ingest_image",
+    "WebpageCanvas",
+    "RoastCanvas",
 ]

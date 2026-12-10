@@ -70,6 +70,42 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+
+
+def _cmd_webpage_or_roast(args: argparse.Namespace) -> int:
+    import json
+    from .webpage import RoastCanvas, WebpageCanvas
+
+    cls = RoastCanvas if args.command == "roast" else WebpageCanvas
+    src = args.source
+    sfx_opt = args.sfx if hasattr(args, "sfx") else ("auto" if args.command == "roast" else False)
+    if src.startswith(("http://", "https://")):
+        canvas = cls.from_url(src, aspect=args.aspect, sfx=sfx_opt)
+    elif src.lower().endswith(".pdf"):
+        canvas = cls.from_pdf(src, aspect=args.aspect, sfx=sfx_opt)
+    elif src.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+        canvas = cls.from_image(src, aspect=args.aspect, sfx=sfx_opt)
+    else:
+        html_txt = Path(src).read_text(encoding="utf-8")
+        canvas = cls.from_html(html_txt, url_label=Path(src).name, aspect=args.aspect, sfx=sfx_opt)
+
+    beats = json.loads(Path(args.script).read_text(encoding="utf-8"))
+    if isinstance(beats, dict) and "beats" in beats:
+        beats = beats["beats"]
+    canvas.apply_script(beats)
+
+    out = Path(args.output)
+    ext = out.suffix.lower()
+    if ext == ".png":
+        canvas.render_png(out, norm_t=1.0)
+    elif ext == ".gif":
+        canvas.render_gif(out, fps=args.fps, speed=args.speed)
+    else:
+        canvas.render_mp4(out, fps=args.fps, speed=args.speed, voiceover=args.voiceover)
+    print(f"Wrote {out} ({out.stat().st_size / 1024:.1f} KB)")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="inkflow", description="InkFlow handwritten whiteboard & MathJax CLI.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -95,6 +131,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_bench.add_argument("--height", type=int, default=1080)
     p_bench.add_argument("--frames", type=int, default=300)
     p_bench.set_defaults(func=_cmd_benchmark)
+
+    p_roast = sub.add_parser("roast", help="Roast a webpage, HTML file, PDF, or screenshot with doodles, stamps & SFX.")
+    p_roast.add_argument("source", help="URL, HTML file, PDF, or image path")
+    p_roast.add_argument("--script", required=True, help="Path to roast.json beat script")
+    p_roast.add_argument("-o", "--output", default="roast.mp4", help="Output path (.mp4, .gif, or .png)")
+    p_roast.add_argument("--aspect", default="16:9", choices=["16:9", "9:16"])
+    p_roast.add_argument("--sfx", default="auto", choices=["auto", "off"])
+    p_roast.add_argument("--fps", type=int, default=30)
+    p_roast.add_argument("--speed", type=float, default=1.0)
+    p_roast.add_argument("--voiceover", default=None, help="Optional voiceover WAV/MP3 path")
+    p_roast.set_defaults(func=_cmd_webpage_or_roast)
+
+    p_ann = sub.add_parser("annotate", help="Annotate a STEM webpage, PDF paper, or document with MathJax margin notes.")
+    p_ann.add_argument("source", help="URL, HTML file, PDF, or image path")
+    p_ann.add_argument("--script", required=True, help="Path to study.json beat script")
+    p_ann.add_argument("-o", "--output", default="annotated.mp4", help="Output path (.mp4, .gif, or .png)")
+    p_ann.add_argument("--aspect", default="16:9", choices=["16:9", "9:16"])
+    p_ann.add_argument("--fps", type=int, default=30)
+    p_ann.add_argument("--speed", type=float, default=1.0)
+    p_ann.add_argument("--voiceover", default=None, help="Optional voiceover WAV/MP3 path")
+    p_ann.set_defaults(func=_cmd_webpage_or_roast)
 
     args = parser.parse_args(argv)
     return args.func(args)
