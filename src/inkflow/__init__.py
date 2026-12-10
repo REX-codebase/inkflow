@@ -127,6 +127,7 @@ from .voice import (
     VoiceTrack,
     parse_bookmarks,
     analyze_voice_clips,
+    load_builtin_voice_profile,
     resolve_voice_service,
 )
 from .papermap import (
@@ -241,6 +242,7 @@ __all__ = [
     "VoiceTrack",
     "parse_bookmarks",
     "analyze_voice_clips",
+    "load_builtin_voice_profile",
     "resolve_voice_service",
     "PaperMap3D",
     "build_arc_3d_items",

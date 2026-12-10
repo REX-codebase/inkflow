@@ -581,5 +581,24 @@ class TestInkFlowEngine(unittest.TestCase):
             self.assertEqual(loaded.speaker_id, "test")
 
 
+
+    def test_v081_bundled_rex_voice_profile_and_resolver(self) -> None:
+        from inkflow import VoiceClonnxService, load_builtin_voice_profile, resolve_voice_service
+
+        prof = load_builtin_voice_profile("rex")
+        self.assertEqual(prof.speaker_id, "rex")
+        for mood in ("explainer", "laugh_roast", "equation_calm", "hype_story"):
+            clip = prof.ref_clip_for(mood)
+            self.assertIsNotNone(clip, f"Missing bundled clip for mood={mood}")
+            self.assertTrue(clip.exists(), f"Bundled clip does not exist: {clip}")
+            self.assertGreater(clip.stat().st_size, 500_000)
+
+        svc = VoiceClonnxService()
+        self.assertEqual(svc.profile.speaker_id, "rex")
+        resolved = resolve_voice_service("rex")
+        self.assertIsInstance(resolved, VoiceClonnxService)
+        self.assertEqual(resolved.profile.speaker_id, "rex")
+
+
 if __name__ == "__main__":
     unittest.main()

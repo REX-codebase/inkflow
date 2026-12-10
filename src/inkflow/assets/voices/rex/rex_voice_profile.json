@@ -1,0 +1,66 @@
+{
+  "speaker_id": "rex",
+  "sample_rate": 24000,
+  "moods": {
+    "explainer": {
+      "source_file": "Standard recording 4.mp3",
+      "clean_ref_wav": "explainer_24k.wav",
+      "duration_s": 28.0,
+      "f0_median_hz": 129.7,
+      "f0_range_p10_p90_hz": [
+        107.6,
+        173.9
+      ],
+      "f0_std_hz": 31.2,
+      "wpm": 102.9,
+      "pause_ratio": 0.314,
+      "rms_dbfs": -19.2,
+      "recommended_exaggeration": 0.55
+    },
+    "laugh_roast": {
+      "source_file": "Standard recording 3 (1).mp3",
+      "clean_ref_wav": "laugh_roast_24k.wav",
+      "duration_s": 30.0,
+      "f0_median_hz": 120.0,
+      "f0_range_p10_p90_hz": [
+        104.8,
+        155.8
+      ],
+      "f0_std_hz": 28.6,
+      "wpm": 102.0,
+      "pause_ratio": 0.324,
+      "rms_dbfs": -19.6,
+      "recommended_exaggeration": 0.85
+    },
+    "equation_calm": {
+      "source_file": "Standard recording 5.mp3",
+      "clean_ref_wav": "equation_calm_24k.wav",
+      "duration_s": 29.4,
+      "f0_median_hz": 119.1,
+      "f0_range_p10_p90_hz": [
+        102.6,
+        158.9
+      ],
+      "f0_std_hz": 28.0,
+      "wpm": 98.0,
+      "pause_ratio": 0.28,
+      "rms_dbfs": -18.7,
+      "recommended_exaggeration": 0.35
+    },
+    "hype_story": {
+      "source_file": "Standard recording 6.mp3",
+      "clean_ref_wav": "hype_story_24k.wav",
+      "duration_s": 27.0,
+      "f0_median_hz": 124.4,
+      "f0_range_p10_p90_hz": [
+        103.4,
+        172.7
+      ],
+      "f0_std_hz": 27.9,
+      "wpm": 102.2,
+      "pause_ratio": 0.286,
+      "rms_dbfs": -19.1,
+      "recommended_exaggeration": 0.75
+    }
+  }
+}

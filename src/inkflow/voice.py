@@ -8,6 +8,7 @@ import math
 import re
 import subprocess
 import tempfile
+import warnings
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -321,7 +322,8 @@ class EdgeTTSService(VoiceService):
             dur = _wav_duration(out_wav)
             bms = {m: round(frac * dur, 3) for m, frac in mark_fracs}
             return VoiceSegment(text=clean, wav_path=out_wav, duration_s=dur, bookmarks=bms, mood=mood)
-        except Exception:
+        except Exception as exc:
+            warnings.warn(f"InkFlow TTS fallback ({self.__class__.__name__}): {exc}", RuntimeWarning, stacklevel=2)
             return self._fallback.synthesize(text, out_wav, mood=mood)
 
 
@@ -371,8 +373,18 @@ class ChatterboxService(VoiceService):
             dur = _wav_duration(out_wav)
             bms = {m: round(frac * dur, 3) for m, frac in mark_fracs}
             return VoiceSegment(text=clean, wav_path=out_wav, duration_s=dur, bookmarks=bms, mood=mood)
-        except Exception:
+        except Exception as exc:
+            warnings.warn(f"InkFlow TTS fallback ({self.__class__.__name__}): {exc}", RuntimeWarning, stacklevel=2)
             return self._fallback.synthesize(text, out_wav, mood=mood)
+
+
+def load_builtin_voice_profile(name: str = "rex") -> VoiceProfile:
+    """Load a voice profile bundled inside the InkFlow package (default: ``'rex'``)."""
+    voice_dir = Path(__file__).resolve().parent / "assets" / "voices" / name.strip().lower()
+    profile_json = voice_dir / f"{name.strip().lower()}_voice_profile.json"
+    if not profile_json.exists():
+        raise FileNotFoundError(f"Built-in voice profile {name!r} not found at {profile_json}")
+    return VoiceProfile.load(profile_json)
 
 
 class VoiceClonnxService(VoiceService):
@@ -380,13 +392,19 @@ class VoiceClonnxService(VoiceService):
 
     def __init__(
         self,
-        profile: Union[VoiceProfile, str, Path],
+        profile: Optional[Union[VoiceProfile, str, Path]] = None,
         engine: str = "openvoice",
         base_voice: str = "en-IN-PrabhatNeural",
         rate: str = "-12%",
         sample_rate: int = 24000,
     ) -> None:
-        self.profile = VoiceProfile.load(profile) if isinstance(profile, (str, Path)) else profile
+        if profile is None:
+            self.profile = load_builtin_voice_profile("rex")
+        elif isinstance(profile, (str, Path)):
+            p = Path(profile)
+            self.profile = VoiceProfile.load(p) if p.exists() else load_builtin_voice_profile(str(profile))
+        else:
+            self.profile = profile
         self.engine = engine
         self.sample_rate = int(sample_rate)
         self._base = EdgeTTSService(voice=base_voice, rate=rate, sample_rate=sample_rate)
@@ -419,7 +437,8 @@ class VoiceClonnxService(VoiceService):
             base_wav.unlink(missing_ok=True)
             dur = _wav_duration(out_wav)
             return VoiceSegment(text=seg.text, wav_path=out_wav, duration_s=dur, bookmarks=seg.bookmarks, mood=mood)
-        except Exception:
+        except Exception as exc:
+            warnings.warn(f"InkFlow VoiceClonnx fallback (using base TTS): {exc}", RuntimeWarning, stacklevel=2)
             base_wav.replace(out_wav)
             return VoiceSegment(text=seg.text, wav_path=out_wav, duration_s=seg.duration_s, bookmarks=seg.bookmarks, mood=mood)
 
@@ -429,17 +448,20 @@ def resolve_voice_service(voice: Optional[Union[str, VoiceService, VoiceProfile]
     if isinstance(voice, VoiceService):
         return voice
     if isinstance(voice, VoiceProfile):
-        return ChatterboxService(voice)
+        return VoiceClonnxService(voice)
     if voice is None or voice == "silent":
         return SilentTTSService()
     v = str(voice).strip()
-    if v.lower() == "edge":
+    vl = v.lower()
+    if vl in ("rex", "voiceclonnx", "onnx", "default"):
+        return VoiceClonnxService(load_builtin_voice_profile("rex"))
+    if vl == "edge":
         return EdgeTTSService()
-    if v.lower() == "file":
+    if vl == "file":
         return FileAudioService()
     if v.endswith(".json") and Path(v).exists():
-        return ChatterboxService(VoiceProfile.load(v))
-    return EdgeTTSService(voice=v if "-" in v else "en-US-AndrewNeural")
+        return VoiceClonnxService(VoiceProfile.load(v))
+    return EdgeTTSService(voice=v if "-" in v else "en-IN-PrabhatNeural")
 
 
 class VoiceTrack:
