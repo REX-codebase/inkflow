@@ -598,18 +598,22 @@ class NativeWhiteboardScene:
                 ).astype(np.uint8)
             art._native_comp = np.ascontiguousarray(comp, dtype=np.uint8)
 
-        self._lib.inkflow_multiply_blit(
-            dst_ptr,
-            self.W,
-            self.H,
-            art._native_comp.ctypes.data_as(_U8_P),
-            art.w,
-            art.h,
-            int(art.x0),
-            int(art.y0),
-            self._dirty_ptr if mark_dirty else None,
-            self._num_dirty_words if mark_dirty else 0,
-        )
+        if math.isfinite(art.x0) and math.isfinite(art.y0) and art.w > 0 and art.h > 0:
+            dst_x = int(art.x0)
+            dst_y = int(art.y0)
+            if dst_x < self.W and dst_y < self.H and dst_x + art.w > 0 and dst_y + art.h > 0:
+                self._lib.inkflow_multiply_blit(
+                    dst_ptr,
+                    self.W,
+                    self.H,
+                    art._native_comp.ctypes.data_as(_U8_P),
+                    art.w,
+                    art.h,
+                    dst_x,
+                    dst_y,
+                    self._dirty_ptr if mark_dirty else None,
+                    self._num_dirty_words if mark_dirty else 0,
+                )
         return active_tip
 
     def _draw_packed_item(
@@ -741,23 +745,26 @@ class NativeWhiteboardScene:
                 tool, tip = self._draw_packed_item(self._frame_ptr, self.baked_up_to, p)
                 if tip is not None and tool in ("pen", "hl"):
                     is_drawing = True
-                    sprite = _bake_nib_sprite(tool, tip[2])
-                    dst_x = int(round(tip[0])) - sprite.anchor_x
-                    dst_y = int(round(tip[1])) - sprite.anchor_y
-                    self._lib.inkflow_blit_sprite(
-                        self._frame_ptr,
-                        self.W,
-                        self.H,
-                        sprite.bgra.ctypes.data_as(_U8_P),
-                        sprite.w,
-                        sprite.h,
-                        sprite.row_x0.ctypes.data_as(_I32_P),
-                        sprite.row_x1.ctypes.data_as(_I32_P),
-                        dst_x,
-                        dst_y,
-                        self._dirty_ptr,
-                        self._num_dirty_words,
-                    )
+                    tx, ty = tip[0], tip[1]
+                    if math.isfinite(tx) and math.isfinite(ty):
+                        sprite = _bake_nib_sprite(tool, tip[2])
+                        dst_x = int(round(tx)) - sprite.anchor_x
+                        dst_y = int(round(ty)) - sprite.anchor_y
+                        if dst_x < self.W and dst_y < self.H and dst_x + sprite.w > 0 and dst_y + sprite.h > 0:
+                            self._lib.inkflow_blit_sprite(
+                                self._frame_ptr,
+                                self.W,
+                                self.H,
+                                sprite.bgra.ctypes.data_as(_U8_P),
+                                sprite.w,
+                                sprite.h,
+                                sprite.row_x0.ctypes.data_as(_I32_P),
+                                sprite.row_x1.ctypes.data_as(_I32_P),
+                                dst_x,
+                                dst_y,
+                                self._dirty_ptr,
+                                self._num_dirty_words,
+                            )
 
         if self.viewport_h is not None:
             y0 = int(round(max(0.0, min(float(self.H - self.viewport_h), offset_y))))

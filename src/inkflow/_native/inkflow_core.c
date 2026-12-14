@@ -587,36 +587,50 @@ INKFLOW_API void inkflow_blit_sprite(
     if (!dst_bgra || !sprite_bgra || !row_x0 || !row_x1) return;
     if (W <= 0 || H <= 0 || sw <= 0 || sh <= 0) return;
 
-    int32_t y_start = (dst_y < 0) ? -dst_y : 0;
-    int32_t y_end = (dst_y + sh > H) ? (H - dst_y) : sh;
+    int64_t W64 = (int64_t)W;
+    int64_t H64 = (int64_t)H;
+    int64_t sw64 = (int64_t)sw;
+    int64_t sh64 = (int64_t)sh;
+    int64_t dst_x64 = (int64_t)dst_x;
+    int64_t dst_y64 = (int64_t)dst_y;
+
+    if (dst_x64 >= W64 || dst_y64 >= H64 || dst_x64 + sw64 <= 0 || dst_y64 + sh64 <= 0) {
+        return;
+    }
+
+    int64_t y_start = (dst_y64 < 0) ? -dst_y64 : 0;
+    int64_t y_end = (dst_y64 + sh64 > H64) ? (H64 - dst_y64) : sh64;
     if (y_start >= y_end) return;
 
-    int32_t min_dx = W, min_dy = H, max_dx = 0, max_dy = 0;
-    size_t dst_stride = (size_t)W * 4u;
-    size_t src_stride = (size_t)sw * 4u;
+    int64_t min_dx = W64, min_dy = H64, max_dx = 0, max_dy = 0;
+    size_t dst_stride = (size_t)W64 * 4u;
+    size_t src_stride = (size_t)sw64 * 4u;
 
-    for (int32_t sy = y_start; sy < y_end; ++sy) {
-        int32_t sx0 = clampi(row_x0[sy], 0, sw);
-        int32_t sx1 = clampi(row_x1[sy], 0, sw);
+    for (int64_t sy = y_start; sy < y_end; ++sy) {
+        int64_t sx0 = (int64_t)clampi(row_x0[sy], 0, sw);
+        int64_t sx1 = (int64_t)clampi(row_x1[sy], 0, sw);
         if (sx0 >= sx1) continue;
-        if (dst_x + sx0 < 0) sx0 = -dst_x;
-        if (dst_x + sx1 > W) sx1 = W - dst_x;
+        if (dst_x64 + sx0 < 0) sx0 = -dst_x64;
+        if (dst_x64 + sx1 > W64) sx1 = W64 - dst_x64;
         if (sx0 >= sx1) continue;
 
-        int32_t dy = dst_y + sy;
+        int64_t dy = dst_y64 + sy;
+        int64_t dx0 = dst_x64 + sx0;
+        int64_t dx1 = dst_x64 + sx1;
         if (dy < min_dy) min_dy = dy;
         if (dy + 1 > max_dy) max_dy = dy + 1;
-        if (dst_x + sx0 < min_dx) min_dx = dst_x + sx0;
-        if (dst_x + sx1 > max_dx) max_dx = dst_x + sx1;
+        if (dx0 < min_dx) min_dx = dx0;
+        if (dx1 > max_dx) max_dx = dx1;
 
         const uint8_t *srow = sprite_bgra + (size_t)sy * src_stride;
         uint8_t *drow = dst_bgra + (size_t)dy * dst_stride;
 
-        for (int32_t sx = sx0; sx < sx1; ++sx) {
+        for (int64_t sx = sx0; sx < sx1; ++sx) {
             const uint8_t *sp = srow + (size_t)sx * 4u;
             uint32_t sa = sp[3];
             if (sa == 0u) continue;
-            uint8_t *dp = drow + (size_t)(dst_x + sx) * 4u;
+            int64_t dx = dst_x64 + sx;
+            uint8_t *dp = drow + (size_t)dx * 4u;
             if (sa == 255u) {
                 dp[0] = sp[0];
                 dp[1] = sp[1];
@@ -636,7 +650,11 @@ INKFLOW_API void inkflow_blit_sprite(
     }
 
     if (min_dx < max_dx && min_dy < max_dy) {
-        mark_dirty_rect(dirty_bits, num_words, W, H, min_dx, min_dy, max_dx, max_dy);
+        mark_dirty_rect(
+            dirty_bits, num_words, W, H,
+            (int32_t)min_dx, (int32_t)min_dy,
+            (int32_t)max_dx, (int32_t)max_dy
+        );
     }
 }
 
@@ -657,22 +675,35 @@ INKFLOW_API void inkflow_multiply_blit(
 ) {
     if (!dst_bgra || !src_bgr || W <= 0 || H <= 0 || sw <= 0 || sh <= 0) return;
 
-    int32_t x_start = (dst_x < 0) ? -dst_x : 0;
-    int32_t y_start = (dst_y < 0) ? -dst_y : 0;
-    int32_t x_end = (dst_x + sw > W) ? (W - dst_x) : sw;
-    int32_t y_end = (dst_y + sh > H) ? (H - dst_y) : sh;
+    int64_t W64 = (int64_t)W;
+    int64_t H64 = (int64_t)H;
+    int64_t sw64 = (int64_t)sw;
+    int64_t sh64 = (int64_t)sh;
+    int64_t dst_x64 = (int64_t)dst_x;
+    int64_t dst_y64 = (int64_t)dst_y;
+
+    if (dst_x64 >= W64 || dst_y64 >= H64 || dst_x64 + sw64 <= 0 || dst_y64 + sh64 <= 0) {
+        return;
+    }
+
+    int64_t x_start = (dst_x64 < 0) ? -dst_x64 : 0;
+    int64_t y_start = (dst_y64 < 0) ? -dst_y64 : 0;
+    int64_t x_end = (dst_x64 + sw64 > W64) ? (W64 - dst_x64) : sw64;
+    int64_t y_end = (dst_y64 + sh64 > H64) ? (H64 - dst_y64) : sh64;
     if (x_start >= x_end || y_start >= y_end) return;
 
-    size_t dst_stride = (size_t)W * 4u;
-    size_t src_stride = (size_t)sw * 3u;
+    size_t dst_stride = (size_t)W64 * 4u;
+    size_t src_stride = (size_t)sw64 * 3u;
 
-    for (int32_t sy = y_start; sy < y_end; ++sy) {
+    for (int64_t sy = y_start; sy < y_end; ++sy) {
+        int64_t dy = dst_y64 + sy;
         const uint8_t *srow = src_bgr + (size_t)sy * src_stride;
-        uint8_t *drow = dst_bgra + (size_t)(dst_y + sy) * dst_stride;
-        for (int32_t sx = x_start; sx < x_end; ++sx) {
+        uint8_t *drow = dst_bgra + (size_t)dy * dst_stride;
+        for (int64_t sx = x_start; sx < x_end; ++sx) {
             const uint8_t *sp = srow + (size_t)sx * 3u;
             if (sp[0] == 255u && sp[1] == 255u && sp[2] == 255u) continue;
-            uint8_t *dp = drow + (size_t)(dst_x + sx) * 4u;
+            int64_t dx = dst_x64 + sx;
+            uint8_t *dp = drow + (size_t)dx * 4u;
             dp[0] = (uint8_t)((dp[0] * (uint32_t)sp[0] + 127u) / 255u);
             dp[1] = (uint8_t)((dp[1] * (uint32_t)sp[1] + 127u) / 255u);
             dp[2] = (uint8_t)((dp[2] * (uint32_t)sp[2] + 127u) / 255u);
@@ -681,8 +712,8 @@ INKFLOW_API void inkflow_multiply_blit(
 
     mark_dirty_rect(
         dirty_bits, num_words, W, H,
-        dst_x + x_start, dst_y + y_start,
-        dst_x + x_end, dst_y + y_end
+        (int32_t)(dst_x64 + x_start), (int32_t)(dst_y64 + y_start),
+        (int32_t)(dst_x64 + x_end), (int32_t)(dst_y64 + y_end)
     );
 }
 
