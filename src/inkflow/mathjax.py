@@ -14,6 +14,15 @@ StrokeDict = Dict[str, Any]
 ASTNode = Tuple[Any, ...]
 
 _XHEIGHT_LOWER = frozenset("acemnopqrsuvwxyzıȷαγεμνοπρσω")
+MAX_MATHJAX_DEPTH = 64
+
+
+def _check_depth(depth: int, max_depth: int = MAX_MATHJAX_DEPTH) -> None:
+    """Raise ValueError when nesting depth exceeds the allowed ceiling."""
+    if depth > max_depth:
+        raise ValueError(
+            f"MathJax expression exceeds maximum nesting depth of {MAX_MATHJAX_DEPTH}"
+        )
 
 
 class Anchor(NamedTuple):
@@ -110,7 +119,7 @@ def _delim_width(ch: str, size: float) -> float:
     return size * 0.42
 
 
-def _read_braced(s: str, idx: int) -> Tuple[str, int]:
+def _read_braced(s: str, idx: int, max_depth: int = MAX_MATHJAX_DEPTH) -> Tuple[str, int]:
     """Read a {...} group starting at s[idx] == '{', returning (inner_str, next_idx)."""
     assert idx < len(s) and s[idx] == '{'
     depth = 0
@@ -122,6 +131,7 @@ def _read_braced(s: str, idx: int) -> Tuple[str, int]:
             continue
         if s[i] == '{':
             depth += 1
+            _check_depth(depth, max_depth)
         elif s[i] == '}':
             depth -= 1
             if depth == 0:
@@ -130,7 +140,7 @@ def _read_braced(s: str, idx: int) -> Tuple[str, int]:
     return s[start:], len(s)
 
 
-def _read_optional_bracket(s: str, idx: int) -> Tuple[Optional[str], int]:
+def _read_optional_bracket(s: str, idx: int, max_depth: int = MAX_MATHJAX_DEPTH) -> Tuple[Optional[str], int]:
     """Read an optional [...] group starting at s[idx] == '[', returning (inner_str, next_idx)."""
     j = idx
     while j < len(s) and s[j] == ' ':
@@ -143,6 +153,7 @@ def _read_optional_bracket(s: str, idx: int) -> Tuple[Optional[str], int]:
     while i < len(s):
         if s[i] == '[':
             depth += 1
+            _check_depth(depth, max_depth)
         elif s[i] == ']':
             depth -= 1
             if depth == 0:
@@ -151,14 +162,14 @@ def _read_optional_bracket(s: str, idx: int) -> Tuple[Optional[str], int]:
     return s[start:], len(s)
 
 
-def _read_arg(s: str, idx: int) -> Tuple[str, int]:
+def _read_arg(s: str, idx: int, max_depth: int = MAX_MATHJAX_DEPTH) -> Tuple[str, int]:
     """Read either a braced {...} group or a single token (char or \\cmd)."""
     while idx < len(s) and s[idx] == ' ':
         idx += 1
     if idx >= len(s):
         return "", idx
     if s[idx] == '{':
-        return _read_braced(s, idx)
+        return _read_braced(s, idx, max_depth=max_depth)
     if s[idx] == '\\':
         if idx + 1 < len(s) and not s[idx + 1].isalpha():
             return s[idx:idx + 2], idx + 2
@@ -192,9 +203,10 @@ def _read_delim_token(s: str, idx: int) -> Tuple[str, int]:
     return s[idx], idx + 1
 
 
-def _find_matching_right(s: str, idx: int) -> Tuple[str, str, int]:
+def _find_matching_right(s: str, idx: int, max_depth: int = MAX_MATHJAX_DEPTH) -> Tuple[str, str, int]:
     """Scan from idx for matching \\right<delim> at nesting depth 0."""
     depth = 1
+    _check_depth(depth, max_depth)
     i = idx
     n = len(s)
     while i < n:
@@ -205,6 +217,7 @@ def _find_matching_right(s: str, idx: int) -> Tuple[str, str, int]:
             cmd = s[i + 1:j]
             if cmd == 'left':
                 depth += 1
+                _check_depth(depth, max_depth)
                 _, i = _read_delim_token(s, j)
                 continue
             if cmd == 'right':
@@ -220,9 +233,10 @@ def _find_matching_right(s: str, idx: int) -> Tuple[str, str, int]:
     return s[idx:], ".", n
 
 
-def _find_matching_end(s: str, idx: int, env_name: str) -> Tuple[str, int]:
+def _find_matching_end(s: str, idx: int, env_name: str, max_depth: int = MAX_MATHJAX_DEPTH) -> Tuple[str, int]:
     """Scan from idx for matching \\end{env_name} respecting nested \\begin/\\end."""
     depth = 1
+    _check_depth(depth, max_depth)
     i = idx
     n = len(s)
     while i < n:
@@ -232,13 +246,14 @@ def _find_matching_end(s: str, idx: int, env_name: str) -> Tuple[str, int]:
                 j += 1
             cmd = s[i + 1:j]
             if cmd == 'begin':
-                inner_env, next_i = _read_arg(s, j)
+                inner_env, next_i = _read_arg(s, j, max_depth=max_depth)
                 if inner_env.strip() == env_name:
                     depth += 1
+                    _check_depth(depth, max_depth)
                 i = next_i
                 continue
             if cmd == 'end':
-                inner_env, next_i = _read_arg(s, j)
+                inner_env, next_i = _read_arg(s, j, max_depth=max_depth)
                 if inner_env.strip() == env_name:
                     depth -= 1
                     if depth == 0:
@@ -251,7 +266,7 @@ def _find_matching_end(s: str, idx: int, env_name: str) -> Tuple[str, int]:
     return s[idx:], n
 
 
-def _split_top_level(s: str, sep: str) -> List[str]:
+def _split_top_level(s: str, sep: str, max_depth: int = MAX_MATHJAX_DEPTH) -> List[str]:
     """Split string on ``sep`` at brace depth 0 (and outside nested \\begin...\\end)."""
     parts: List[str] = []
     depth = 0
@@ -266,6 +281,7 @@ def _split_top_level(s: str, sep: str) -> List[str]:
             continue
         if s[i] == '{':
             depth += 1
+            _check_depth(depth, max_depth)
             i += 1
             continue
         if s[i] == '}':
@@ -279,6 +295,7 @@ def _split_top_level(s: str, sep: str) -> List[str]:
             cmd = s[i + 1:j]
             if cmd == 'begin':
                 env_depth += 1
+                _check_depth(env_depth, max_depth)
                 i = j
                 continue
             if cmd == 'end':
@@ -305,8 +322,9 @@ def _suppress_ij_dots(nodes: List[ASTNode]) -> List[ASTNode]:
     return nodes
 
 
-def _is_xheight_only(nodes: List[ASTNode]) -> bool:
+def _is_xheight_only(nodes: List[ASTNode], _depth: int = 0) -> bool:
     """True when nodes consist solely of x-height lowercase chars (no ascenders)."""
+    _check_depth(_depth)
     if not nodes:
         return False
     for nd in nodes:
@@ -314,15 +332,17 @@ def _is_xheight_only(nodes: List[ASTNode]) -> bool:
             if nd[1] not in _XHEIGHT_LOWER:
                 return False
         elif nd[0] in ('group', 'bold'):
-            if not _is_xheight_only(nd[1]):
+            if not _is_xheight_only(nd[1], _depth=_depth + 1):
                 return False
         else:
             return False
     return True
 
 
-def _parse_mathjax(expr: str) -> List[ASTNode]:
+def _parse_mathjax(expr: str, _depth: int = 0) -> List[ASTNode]:
     """Parse a MathJax/LaTeX-like string into a list of AST nodes."""
+    _check_depth(_depth)
+    remaining_depth = MAX_MATHJAX_DEPTH - _depth
     nodes: List[ASTNode] = []
     i = 0
     n = len(expr)
@@ -350,62 +370,68 @@ def _parse_mathjax(expr: str) -> List[ASTNode]:
             if cmd in LATEX_SYMBOLS:
                 nodes.append(('char', LATEX_SYMBOLS[cmd]))
             elif cmd in ('text', 'mathrm', 'mathit', 'operatorname'):
-                arg, i = _read_arg(expr, i)
-                nodes.append(('group', _parse_mathjax(arg)))
+                arg, i = _read_arg(expr, i, max_depth=remaining_depth)
+                nodes.append(('group', _parse_mathjax(arg, _depth=_depth + 1)))
             elif cmd in ('mathbf', 'boldsymbol', 'mathbb', 'bm'):
-                arg, i = _read_arg(expr, i)
-                nodes.append(('bold', _parse_mathjax(arg)))
+                arg, i = _read_arg(expr, i, max_depth=remaining_depth)
+                nodes.append(('bold', _parse_mathjax(arg, _depth=_depth + 1)))
             elif cmd in ('vec', 'hat', 'bar', 'overline', 'dot', 'ddot'):
-                arg, i = _read_arg(expr, i)
-                body_nodes = _parse_mathjax(arg)
+                arg, i = _read_arg(expr, i, max_depth=remaining_depth)
+                body_nodes = _parse_mathjax(arg, _depth=_depth + 1)
                 if cmd in ('hat', 'vec', 'dot', 'ddot'):
                     body_nodes = _suppress_ij_dots(body_nodes)
                 kind_name = 'bar' if cmd == 'overline' else cmd
                 nodes.append(('accent', kind_name, body_nodes))
             elif cmd == 'color':
-                cname, i = _read_arg(expr, i)
-                body, i = _read_arg(expr, i)
-                nodes.append(('color', cname.strip().lower(), _parse_mathjax(body)))
+                cname, i = _read_arg(expr, i, max_depth=remaining_depth)
+                body, i = _read_arg(expr, i, max_depth=remaining_depth)
+                nodes.append(('color', cname.strip().lower(), _parse_mathjax(body, _depth=_depth + 1)))
             elif cmd == 'boxed':
-                body, i = _read_arg(expr, i)
-                nodes.append(('boxed', _parse_mathjax(body)))
+                body, i = _read_arg(expr, i, max_depth=remaining_depth)
+                nodes.append(('boxed', _parse_mathjax(body, _depth=_depth + 1)))
             elif cmd == 'sqrt':
-                idx_str, i = _read_optional_bracket(expr, i)
-                body, i = _read_arg(expr, i)
-                idx_nodes = _parse_mathjax(idx_str) if idx_str is not None else None
-                nodes.append(('sqrt', _parse_mathjax(body), idx_nodes))
+                idx_str, i = _read_optional_bracket(expr, i, max_depth=remaining_depth)
+                body, i = _read_arg(expr, i, max_depth=remaining_depth)
+                idx_nodes = _parse_mathjax(idx_str, _depth=_depth + 1) if idx_str is not None else None
+                nodes.append(('sqrt', _parse_mathjax(body, _depth=_depth + 1), idx_nodes))
             elif cmd == 'anchor':
-                aname, i = _read_arg(expr, i)
-                body, i = _read_arg(expr, i)
-                nodes.append(('anchor', aname.strip(), _parse_mathjax(body)))
+                aname, i = _read_arg(expr, i, max_depth=remaining_depth)
+                body, i = _read_arg(expr, i, max_depth=remaining_depth)
+                nodes.append(('anchor', aname.strip(), _parse_mathjax(body, _depth=_depth + 1)))
             elif cmd == 'frac':
-                num, i = _read_arg(expr, i)
-                den, i = _read_arg(expr, i)
-                nodes.append(('frac', _parse_mathjax(num), _parse_mathjax(den)))
+                num, i = _read_arg(expr, i, max_depth=remaining_depth)
+                den, i = _read_arg(expr, i, max_depth=remaining_depth)
+                nodes.append(('frac', _parse_mathjax(num, _depth=_depth + 1), _parse_mathjax(den, _depth=_depth + 1)))
             elif cmd in ('xrightarrow', 'xrightleftharpoons'):
-                below, i = _read_optional_bracket(expr, i)
-                above, i = _read_arg(expr, i)
-                nodes.append(('xarrow', cmd, _parse_mathjax(above), _parse_mathjax(below) if below else []))
+                below, i = _read_optional_bracket(expr, i, max_depth=remaining_depth)
+                above, i = _read_arg(expr, i, max_depth=remaining_depth)
+                nodes.append((
+                    'xarrow',
+                    cmd,
+                    _parse_mathjax(above, _depth=_depth + 1),
+                    _parse_mathjax(below, _depth=_depth + 1) if below else [],
+                ))
             elif cmd in ('upbond', 'downbond', 'updouble', 'downdouble'):
-                body, i = _read_arg(expr, i)
-                nodes.append(('vbond', cmd, _parse_mathjax(body)))
+                body, i = _read_arg(expr, i, max_depth=remaining_depth)
+                nodes.append(('vbond', cmd, _parse_mathjax(body, _depth=_depth + 1)))
             elif cmd == 'left':
                 ldelim, i = _read_delim_token(expr, i)
-                inner_str, rdelim, i = _find_matching_right(expr, i)
-                nodes.append(('delim', ldelim, rdelim, _parse_mathjax(inner_str)))
+                inner_str, rdelim, i = _find_matching_right(expr, i, max_depth=remaining_depth)
+                nodes.append(('delim', ldelim, rdelim, _parse_mathjax(inner_str, _depth=_depth + 1)))
             elif cmd == 'right':
                 _, i = _read_delim_token(expr, i)
             elif cmd == 'begin':
-                env_name, i = _read_arg(expr, i)
+                env_name, i = _read_arg(expr, i, max_depth=remaining_depth)
                 env_clean = env_name.strip()
-                body_str, i = _find_matching_end(expr, i, env_clean)
-                raw_rows = _split_top_level(body_str.strip(), r'\\')
+                body_str, i = _find_matching_end(expr, i, env_clean, max_depth=remaining_depth)
+                cell_depth_budget = max(0, remaining_depth - 1)
+                raw_rows = _split_top_level(body_str.strip(), r'\\', max_depth=cell_depth_budget)
                 rows: List[List[List[ASTNode]]] = []
                 for rr in raw_rows:
                     if not rr.strip() and len(raw_rows) > 1:
                         continue
-                    cols = _split_top_level(rr, '&')
-                    rows.append([_parse_mathjax(c.strip()) for c in cols])
+                    cols = _split_top_level(rr, '&', max_depth=cell_depth_budget)
+                    rows.append([_parse_mathjax(c.strip(), _depth=_depth + 1) for c in cols])
                 if not rows:
                     rows = [[[]]]
                 nodes.append(('matrix', env_clean, rows))
@@ -420,8 +446,8 @@ def _parse_mathjax(expr: str) -> List[ASTNode]:
                     nodes.append(('char', c))
         elif ch in ('_', '^'):
             is_sub = ch == '_'
-            arg, i = _read_arg(expr, i + 1)
-            sub_nodes = _parse_mathjax(arg)
+            arg, i = _read_arg(expr, i + 1, max_depth=remaining_depth)
+            sub_nodes = _parse_mathjax(arg, _depth=_depth + 1)
             if nodes and nodes[-1][0] == 'scripts':
                 prev = nodes[-1]
                 if is_sub:
@@ -431,8 +457,8 @@ def _parse_mathjax(expr: str) -> List[ASTNode]:
             else:
                 nodes.append(('scripts', sub_nodes if is_sub else None, None if is_sub else sub_nodes))
         elif ch == '{':
-            body, i = _read_braced(expr, i)
-            nodes.append(('group', _parse_mathjax(body)))
+            body, i = _read_braced(expr, i, max_depth=remaining_depth)
+            nodes.append(('group', _parse_mathjax(body, _depth=_depth + 1)))
         else:
             nodes.append(('char', ch))
             i += 1
@@ -443,8 +469,10 @@ def _matrix_layout(
     env_name: str,
     rows: List[List[List[ASTNode]]],
     size: float,
+    _depth: int = 0,
 ) -> Dict[str, Any]:
     """Compute exact shared geometry for a 2D matrix so _measure_bbox & emit match identically."""
+    _check_depth(_depth)
     c_sz = size * _LAYOUT["mat_cell_scale"]
     n_rows = len(rows)
     n_cols = max((len(r) for r in rows), default=1)
@@ -457,7 +485,7 @@ def _matrix_layout(
         row_bbs: List[BBox] = []
         for c_idx in range(n_cols):
             cell_ast = row[c_idx] if c_idx < len(row) else []
-            bb = _measure_bbox(cell_ast, c_sz)
+            bb = _measure_bbox(cell_ast, c_sz, _depth=_depth + 1)
             row_bbs.append(bb)
             if bb.width > col_w[c_idx]:
                 col_w[c_idx] = bb.width
@@ -524,9 +552,15 @@ def _matrix_layout(
     }
 
 
-def _accent_geometry(kind: str, body: List[ASTNode], bb: BBox, size: float) -> Tuple[float, float]:
+def _accent_geometry(
+    kind: str,
+    body: List[ASTNode],
+    bb: BBox,
+    size: float,
+    _depth: int = 0,
+) -> Tuple[float, float]:
     """Return (accent_y_base, new_top_relative_to_cy) for an accent over ``body``."""
-    base_top = size * 0.34 if _is_xheight_only(body) else bb.top
+    base_top = size * 0.34 if _is_xheight_only(body, _depth=_depth + 1) else bb.top
     if kind == 'vec':
         ay = base_top - size * 0.14
         return ay, min(bb.top, ay - size * 0.14)
@@ -541,8 +575,9 @@ def _accent_geometry(kind: str, body: List[ASTNode], bb: BBox, size: float) -> T
     return ay, min(bb.top, ay - size * 0.10)
 
 
-def _measure_bbox(nodes: List[ASTNode], size: float) -> BBox:
+def _measure_bbox(nodes: List[ASTNode], size: float, _depth: int = 0) -> BBox:
     """Measure exact horizontal width and vertical (top, bottom) extents relative to cap-top 0."""
+    _check_depth(_depth)
     cur_w = 0.0
     max_w = 0.0
     line_y = 0.0
@@ -564,19 +599,19 @@ def _measure_bbox(nodes: List[ASTNode], size: float) -> BBox:
             cur_w += node[1] * size
         elif kind in ('group', 'bold', 'color', 'anchor'):
             sub = node[1] if kind in ('group', 'bold') else node[2]
-            bb = _measure_bbox(sub, size)
+            bb = _measure_bbox(sub, size, _depth=_depth + 1)
             cur_w += bb.width
             top = min(top, line_y + bb.top)
             bottom = max(bottom, line_y + bb.bottom)
         elif kind == 'accent':
             akind, body = node[1], node[2]
-            bb = _measure_bbox(body, size)
-            _, acc_top = _accent_geometry(akind, body, bb, size)
+            bb = _measure_bbox(body, size, _depth=_depth + 1)
+            _, acc_top = _accent_geometry(akind, body, bb, size, _depth=_depth)
             cur_w += bb.width
             top = min(top, line_y + acc_top)
             bottom = max(bottom, line_y + bb.bottom)
         elif kind == 'boxed':
-            bb = _measure_bbox(node[1], size)
+            bb = _measure_bbox(node[1], size, _depth=_depth + 1)
             pad_x = size * _LAYOUT["boxed_pad_x"]
             pad_y = size * _LAYOUT["boxed_pad_y"]
             cur_w += bb.width + 2.0 * pad_x
@@ -585,17 +620,17 @@ def _measure_bbox(nodes: List[ASTNode], size: float) -> BBox:
         elif kind == 'sqrt':
             body = node[1]
             idx_nodes = node[2] if len(node) > 2 else None
-            bb = _measure_bbox(body, size)
+            bb = _measure_bbox(body, size, _depth=_depth + 1)
             idx_extra = 0.0
             if idx_nodes:
-                idx_bb = _measure_bbox(idx_nodes, size * _LAYOUT["sqrt_idx_scale"])
+                idx_bb = _measure_bbox(idx_nodes, size * _LAYOUT["sqrt_idx_scale"], _depth=_depth + 1)
                 idx_extra = max(0.0, idx_bb.width - size * _LAYOUT["sqrt_hook_w"] * 0.42)
             cur_w += idx_extra + size * _LAYOUT["sqrt_hook_w"] + bb.width + size * _LAYOUT["sqrt_pad_r"]
             top = min(top, line_y + bb.top - size * _LAYOUT["sqrt_pad_top"])
             bottom = max(bottom, line_y + bb.bottom)
         elif kind == 'delim':
             ld, rd, inner = node[1], node[2], node[3]
-            bb = _measure_bbox(inner, size)
+            bb = _measure_bbox(inner, size, _depth=_depth + 1)
             pad_x = size * _LAYOUT["delim_pad_x"]
             pad_y = size * _LAYOUT["delim_pad_y"]
             lw = _delim_width(ld, size)
@@ -604,14 +639,14 @@ def _measure_bbox(nodes: List[ASTNode], size: float) -> BBox:
             top = min(top, line_y + bb.top - pad_y)
             bottom = max(bottom, line_y + bb.bottom + pad_y)
         elif kind == 'matrix':
-            ml = _matrix_layout(node[1], node[2], size)
+            ml = _matrix_layout(node[1], node[2], size, _depth=_depth)
             cur_w += ml["total_w"]
             top = min(top, line_y + ml["y_top"])
             bottom = max(bottom, line_y + ml["y_bot"])
         elif kind == 'scripts':
             sc_sz = size * _LAYOUT["script_scale"]
-            bb1 = _measure_bbox(node[1], sc_sz) if node[1] else None
-            bb2 = _measure_bbox(node[2], sc_sz) if node[2] else None
+            bb1 = _measure_bbox(node[1], sc_sz, _depth=_depth + 1) if node[1] else None
+            bb2 = _measure_bbox(node[2], sc_sz, _depth=_depth + 1) if node[2] else None
             sw1 = bb1.width if bb1 else 0.0
             sw2 = bb2.width if bb2 else 0.0
             cur_w += max(sw1, sw2) + size * _LAYOUT["script_pad_x"]
@@ -621,15 +656,15 @@ def _measure_bbox(nodes: List[ASTNode], size: float) -> BBox:
                 top = min(top, line_y - size * 0.24 + bb2.top)
         elif kind == 'frac':
             f_sz = size * _LAYOUT["frac_scale"]
-            bb1 = _measure_bbox(node[1], f_sz)
-            bb2 = _measure_bbox(node[2], f_sz)
+            bb1 = _measure_bbox(node[1], f_sz, _depth=_depth + 1)
+            bb2 = _measure_bbox(node[2], f_sz, _depth=_depth + 1)
             cur_w += max(bb1.width, bb2.width) + size * (_LAYOUT["frac_inner_pad"] + _LAYOUT["frac_after_pad"])
             top = min(top, line_y - size * 0.42 + bb1.top)
             bottom = max(bottom, line_y + size * 0.66 + bb2.bottom)
         elif kind == 'xarrow':
             l_sz = size * _LAYOUT["xarrow_label_scale"]
-            bba = _measure_bbox(node[2], l_sz) if node[2] else None
-            bbb = _measure_bbox(node[3], l_sz) if node[3] else None
+            bba = _measure_bbox(node[2], l_sz, _depth=_depth + 1) if node[2] else None
+            bbb = _measure_bbox(node[3], l_sz, _depth=_depth + 1) if node[3] else None
             wa = bba.width if bba else 0.0
             wb = bbb.width if bbb else 0.0
             arrow_w = max(size * _LAYOUT["xarrow_min_w"], max(wa, wb) + size * _LAYOUT["xarrow_label_pad"])
@@ -640,7 +675,7 @@ def _measure_bbox(nodes: List[ASTNode], size: float) -> BBox:
                 bottom = max(bottom, line_y + size * 0.54 + size * 0.28 + bbb.bottom)
         elif kind == 'vbond':
             btype, body_n = node[1], node[2]
-            bb = _measure_bbox(body_n, size * 0.92)
+            bb = _measure_bbox(body_n, size * 0.92, _depth=_depth + 1)
             blen = size * 0.78
             if btype in ('upbond', 'updouble'):
                 y_top = -size * 0.06 - blen
@@ -651,9 +686,9 @@ def _measure_bbox(nodes: List[ASTNode], size: float) -> BBox:
     return BBox(max(max_w, cur_w), top, bottom)
 
 
-def _measure_nodes(nodes: List[ASTNode], size: float) -> float:
+def _measure_nodes(nodes: List[ASTNode], size: float, _depth: int = 0) -> float:
     """Measure exact horizontal width of a parsed MathJax AST at the given size."""
-    return _measure_bbox(nodes, size).width
+    return _measure_bbox(nodes, size, _depth=_depth).width
 
 
 def _emit_tall_delim(
@@ -770,7 +805,16 @@ def build_mathjax_strokes(
         "vbond_right_down": -1e9,
     }
 
-    def emit(nodes: List[ASTNode], cx: float, cy: float, cur_size: float, cur_color: Color, cur_width: float) -> float:
+    def emit(
+        nodes: List[ASTNode],
+        cx: float,
+        cy: float,
+        cur_size: float,
+        cur_color: Color,
+        cur_width: float,
+        _depth: int = 0,
+    ) -> float:
+        _check_depth(_depth)
         line_start_x = cx
         for node in nodes:
             kind = node[0]
@@ -791,28 +835,28 @@ def build_mathjax_strokes(
             elif kind == 'space':
                 cx += node[1] * cur_size
             elif kind == 'group':
-                cx = emit(node[1], cx, cy, cur_size, cur_color, cur_width)
+                cx = emit(node[1], cx, cy, cur_size, cur_color, cur_width, _depth=_depth + 1)
             elif kind == 'bold':
-                cx = emit(node[1], cx, cy, cur_size, cur_color, cur_width * _LAYOUT["bold_width_mult"])
+                cx = emit(node[1], cx, cy, cur_size, cur_color, cur_width * _LAYOUT["bold_width_mult"], _depth=_depth + 1)
             elif kind == 'color':
                 col = COLOR_MAP.get(node[1], cur_color)
-                cx = emit(node[2], cx, cy, cur_size, col, cur_width)
+                cx = emit(node[2], cx, cy, cur_size, col, cur_width, _depth=_depth + 1)
             elif kind == 'anchor':
                 aname = node[1]
                 x0 = cx
-                bb = _measure_bbox(node[2], cur_size)
-                cx = emit(node[2], cx, cy, cur_size, cur_color, cur_width)
+                bb = _measure_bbox(node[2], cur_size, _depth=_depth + 1)
+                cx = emit(node[2], cx, cy, cur_size, cur_color, cur_width, _depth=_depth + 1)
                 y0_a = cy + bb.top
                 y1_a = cy + bb.bottom
                 anchors[aname] = Anchor(0.5 * (x0 + cx), 0.5 * (y0_a + y1_a), x0, y0_a, cx, y1_a)
             elif kind == 'accent':
                 akind, body = node[1], node[2]
-                bb = _measure_bbox(body, cur_size)
+                bb = _measure_bbox(body, cur_size, _depth=_depth + 1)
                 x0 = cx
-                cx = emit(body, cx, cy, cur_size, cur_color, cur_width)
+                cx = emit(body, cx, cy, cur_size, cur_color, cur_width, _depth=_depth + 1)
                 w_child = max(cur_size * 0.34, cx - x0)
                 xm = x0 + 0.5 * (cx - x0)
-                ay_rel, _ = _accent_geometry(akind, body, bb, cur_size)
+                ay_rel, _ = _accent_geometry(akind, body, bb, cur_size, _depth=_depth)
                 ay = cy + ay_rel
                 acc_w = max(1.4, cur_width * 0.88)
                 if akind == 'vec':
@@ -848,10 +892,10 @@ def build_mathjax_strokes(
             elif kind == 'boxed':
                 pad_x = cur_size * _LAYOUT["boxed_pad_x"]
                 pad_y = cur_size * _LAYOUT["boxed_pad_y"]
-                bb = _measure_bbox(node[1], cur_size)
+                bb = _measure_bbox(node[1], cur_size, _depth=_depth + 1)
                 bx0 = cx
                 cx += pad_x
-                cx = emit(node[1], cx, cy, cur_size, cur_color, cur_width)
+                cx = emit(node[1], cx, cy, cur_size, cur_color, cur_width, _depth=_depth + 1)
                 bx1 = cx + pad_x
                 cx = bx1
                 by0 = cy + bb.top - pad_y
@@ -869,7 +913,7 @@ def build_mathjax_strokes(
             elif kind == 'sqrt':
                 body = node[1]
                 idx_nodes = node[2] if len(node) > 2 else None
-                bb = _measure_bbox(body, cur_size)
+                bb = _measure_bbox(body, cur_size, _depth=_depth + 1)
                 hook_w = cur_size * _LAYOUT["sqrt_hook_w"]
                 pad_r = cur_size * _LAYOUT["sqrt_pad_r"]
                 top_y = cy + bb.top - cur_size * _LAYOUT["sqrt_pad_top"]
@@ -879,11 +923,11 @@ def build_mathjax_strokes(
                 idx_extra = 0.0
                 if idx_nodes:
                     idx_sz = cur_size * _LAYOUT["sqrt_idx_scale"]
-                    idx_bb = _measure_bbox(idx_nodes, idx_sz)
+                    idx_bb = _measure_bbox(idx_nodes, idx_sz, _depth=_depth + 1)
                     idx_extra = max(0.0, idx_bb.width - hook_w * 0.42)
                     idx_x = cx + idx_extra + hook_w * 0.42 - idx_bb.width
                     idx_y = mid_y - idx_sz * 1.02
-                    emit(idx_nodes, idx_x, idx_y, idx_sz, cur_color, max(1.3, cur_width * 0.72))
+                    emit(idx_nodes, idx_x, idx_y, idx_sz, cur_color, max(1.3, cur_width * 0.72), _depth=_depth + 1)
 
                 rx = cx + idx_extra
                 rad_pts = [
@@ -901,11 +945,11 @@ def build_mathjax_strokes(
                     {"pts": add_hand_wobble(rad_pts + bar_pts, 0.38, seed + state["ci"]), "color": cur_color, "width": cur_width * 0.95}
                 )
                 state["ci"] += 1
-                emit(body, rx + hook_w, cy, cur_size, cur_color, cur_width)
+                emit(body, rx + hook_w, cy, cur_size, cur_color, cur_width, _depth=_depth + 1)
                 cx = bar_end_x
             elif kind == 'delim':
                 ld, rd, inner = node[1], node[2], node[3]
-                bb = _measure_bbox(inner, cur_size)
+                bb = _measure_bbox(inner, cur_size, _depth=_depth + 1)
                 pad_x = cur_size * _LAYOUT["delim_pad_x"]
                 pad_y = cur_size * _LAYOUT["delim_pad_y"]
                 lw = _delim_width(ld, cur_size)
@@ -916,7 +960,7 @@ def build_mathjax_strokes(
                     strokes.extend(_emit_tall_delim(ld, cx, y_top, y_bot, lw, cur_color, cur_width, seed + state["ci"]))
                     state["ci"] += 1
                     cx += lw + pad_x
-                cx = emit(inner, cx, cy, cur_size, cur_color, cur_width)
+                cx = emit(inner, cx, cy, cur_size, cur_color, cur_width, _depth=_depth + 1)
                 if rw > 0.0:
                     cx += pad_x
                     strokes.extend(_emit_tall_delim(rd, cx, y_top, y_bot, rw, cur_color, cur_width, seed + state["ci"]))
@@ -924,7 +968,7 @@ def build_mathjax_strokes(
                     cx += rw
             elif kind == 'matrix':
                 env_name, rows = node[1], node[2]
-                ml = _matrix_layout(env_name, rows, cur_size)
+                ml = _matrix_layout(env_name, rows, cur_size, _depth=_depth)
                 y_top = cy + ml["y_top"]
                 y_bot = cy + ml["y_bot"]
                 x0 = cx
@@ -940,7 +984,7 @@ def build_mathjax_strokes(
                         cell_ast = row[c_idx] if c_idx < len(row) else []
                         cbb = ml["cell_bbs"][r_idx][c_idx]
                         cell_x = col_x + 0.5 * (ml["col_w"][c_idx] - cbb.width)
-                        emit(cell_ast, cell_x, ry, ml["c_sz"], cur_color, c_w)
+                        emit(cell_ast, cell_x, ry, ml["c_sz"], cur_color, c_w, _depth=_depth + 1)
                         col_x += ml["col_w"][c_idx] + ml["col_gap"]
                 if ml["rw"] > 0.0:
                     rx = grid_x + ml["inner_w"] + ml["pad_x"]
@@ -954,34 +998,34 @@ def build_mathjax_strokes(
                 x_start = cx
                 end_x = cx
                 if sub_n:
-                    ex1 = emit(sub_n, x_start, cy + cur_size * 0.44, sc_sz, cur_color, sc_w)
+                    ex1 = emit(sub_n, x_start, cy + cur_size * 0.44, sc_sz, cur_color, sc_w, _depth=_depth + 1)
                     end_x = max(end_x, ex1)
                 if sup_n:
-                    ex2 = emit(sup_n, x_start, cy - cur_size * 0.24, sc_sz, cur_color, sc_w)
+                    ex2 = emit(sup_n, x_start, cy - cur_size * 0.24, sc_sz, cur_color, sc_w, _depth=_depth + 1)
                     end_x = max(end_x, ex2)
                 cx = end_x + cur_size * _LAYOUT["script_pad_x"]
             elif kind == 'frac':
                 num_n, den_n = node[1], node[2]
                 f_sz = cur_size * _LAYOUT["frac_scale"]
                 f_w = max(1.6, cur_width * 0.85)
-                w1 = _measure_nodes(num_n, f_sz)
-                w2 = _measure_nodes(den_n, f_sz)
+                w1 = _measure_nodes(num_n, f_sz, _depth=_depth + 1)
+                w2 = _measure_nodes(den_n, f_sz, _depth=_depth + 1)
                 fw = max(w1, w2) + cur_size * _LAYOUT["frac_inner_pad"]
-                emit(num_n, cx + (fw - w1) * 0.5, cy - cur_size * 0.42, f_sz, cur_color, f_w)
+                emit(num_n, cx + (fw - w1) * 0.5, cy - cur_size * 0.42, f_sz, cur_color, f_w, _depth=_depth + 1)
                 bar_y = cy + cur_size * 0.52
                 bar_pts = [(cx + 4 + (fw - 8) * k / 10, bar_y) for k in range(11)]
                 strokes.append(
                     {"pts": add_hand_wobble(bar_pts, 0.4, seed + state["ci"]), "color": cur_color, "width": cur_width * 0.9}
                 )
                 state["ci"] += 1
-                emit(den_n, cx + (fw - w2) * 0.5, cy + cur_size * 0.66, f_sz, cur_color, f_w)
+                emit(den_n, cx + (fw - w2) * 0.5, cy + cur_size * 0.66, f_sz, cur_color, f_w, _depth=_depth + 1)
                 cx += fw + cur_size * _LAYOUT["frac_after_pad"]
             elif kind == 'xarrow':
                 atype, above_n, below_n = node[1], node[2], node[3]
                 l_sz = cur_size * _LAYOUT["xarrow_label_scale"]
                 l_w = max(1.5, cur_width * 0.76)
-                wa = _measure_nodes(above_n, l_sz) if above_n else 0.0
-                wb = _measure_nodes(below_n, l_sz) if below_n else 0.0
+                wa = _measure_nodes(above_n, l_sz, _depth=_depth + 1) if above_n else 0.0
+                wb = _measure_nodes(below_n, l_sz, _depth=_depth + 1) if below_n else 0.0
                 arrow_w = max(
                     cur_size * _LAYOUT["xarrow_min_w"],
                     max(wa, wb) + cur_size * _LAYOUT["xarrow_label_pad"],
@@ -1011,14 +1055,14 @@ def build_mathjax_strokes(
                     )
                 state["ci"] += 2
                 if above_n:
-                    emit(above_n, ax0 + (arrow_w - wa) * 0.5, ay - cur_size * 0.92, l_sz, cur_color, l_w)
+                    emit(above_n, ax0 + (arrow_w - wa) * 0.5, ay - cur_size * 0.92, l_sz, cur_color, l_w, _depth=_depth + 1)
                 if below_n:
-                    emit(below_n, ax0 + (arrow_w - wb) * 0.5, ay + cur_size * 0.28, l_sz, cur_color, l_w)
+                    emit(below_n, ax0 + (arrow_w - wb) * 0.5, ay + cur_size * 0.28, l_sz, cur_color, l_w, _depth=_depth + 1)
                 cx = ax1 + cur_size * _LAYOUT["xarrow_trail_pad"]
             elif kind == 'vbond':
                 btype, body_n = node[1], node[2]
                 acx = state["last_atom_cx"]
-                bw = _measure_nodes(body_n, cur_size * 0.92)
+                bw = _measure_nodes(body_n, cur_size * 0.92, _depth=_depth + 1)
                 blen = cur_size * 0.78
                 is_up = btype in ('upbond', 'updouble')
                 prev_right = state["vbond_right_up"] if is_up else state["vbond_right_down"]
@@ -1038,7 +1082,7 @@ def build_mathjax_strokes(
                         strokes.append(
                             {"pts": add_hand_wobble([(acx + dx, y_bot), (acx + dx, y_top)], 0.25, seed + state["ci"] + 3), "color": cur_color, "width": cur_width * 0.9}
                         )
-                    emit(body_n, label_x, y_top - cur_size * 1.02, cur_size * 0.92, cur_color, cur_width * 0.95)
+                    emit(body_n, label_x, y_top - cur_size * 1.02, cur_size * 0.92, cur_color, cur_width * 0.95, _depth=_depth + 1)
                     state["vbond_right_up"] = label_x + bw
                 else:
                     y_top = cy + cur_size * 1.06
@@ -1055,7 +1099,7 @@ def build_mathjax_strokes(
                         strokes.append(
                             {"pts": add_hand_wobble([(acx + dx, y_top), (acx + dx, y_bot)], 0.25, seed + state["ci"] + 3), "color": cur_color, "width": cur_width * 0.9}
                         )
-                    emit(body_n, label_x, y_bot + cur_size * 0.10, cur_size * 0.92, cur_color, cur_width * 0.95)
+                    emit(body_n, label_x, y_bot + cur_size * 0.10, cur_size * 0.92, cur_color, cur_width * 0.95, _depth=_depth + 1)
                     state["vbond_right_down"] = label_x + bw
                 state["ci"] += 2
         state["max_x"] = max(state["max_x"], cx)

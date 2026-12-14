@@ -599,6 +599,102 @@ class TestInkFlowEngine(unittest.TestCase):
         self.assertIsInstance(resolved, VoiceClonnxService)
         self.assertEqual(resolved.profile.speaker_id, "rex")
 
+    def test_mathjax_nesting_depth_limit_and_cli_error_handling(self) -> None:
+        import contextlib
+        import io
+        from inkflow.mathjax import (
+            MAX_MATHJAX_DEPTH,
+            _is_xheight_only,
+            _measure_bbox,
+            _parse_mathjax,
+        )
+
+        # Normal nested expression under limit renders and measures identically
+        normal_expr = (
+            r"\left(\frac{\sqrt[3]{x^{2^{3}} + y_{1_{2}}}}"
+            r"{\begin{pmatrix} a & \frac{b}{c} \\ d & e \end{pmatrix}}\right)"
+        )
+        bb = measure_mathjax_bbox(normal_expr, size=28)
+        strokes, width, _ = build_mathjax_strokes(normal_expr, x=10, y=20, size=28)
+        self.assertGreater(len(strokes), 5)
+        self.assertAlmostEqual(width, bb.width, places=4)
+
+        # Exact boundary: MAX_MATHJAX_DEPTH succeeds, MAX_MATHJAX_DEPTH + 1 fails
+        at_limit = "{" * MAX_MATHJAX_DEPTH + "x" + "}" * MAX_MATHJAX_DEPTH
+        bb_limit = measure_mathjax_bbox(at_limit, size=24)
+        self.assertGreater(bb_limit.width, 0)
+        strokes_limit, w_limit, _ = build_mathjax_strokes(at_limit, x=0, y=0, size=24)
+        self.assertGreater(len(strokes_limit), 0)
+        self.assertAlmostEqual(w_limit, bb_limit.width, places=6)
+
+        over_limit = "{" * (MAX_MATHJAX_DEPTH + 1) + "x" + "}" * (MAX_MATHJAX_DEPTH + 1)
+        with self.assertRaises(ValueError):
+            measure_mathjax_bbox(over_limit)
+        with self.assertRaises(ValueError):
+            measure_mathjax_width(over_limit)
+        with self.assertRaises(ValueError):
+            build_mathjax_strokes(over_limit, x=0, y=0)
+
+        # Deeply nested braces (1200) and unbalanced inputs must raise ValueError, not RecursionError
+        deep_braces = "{" * 1200 + "x" + "}" * 1200
+        unbalanced_braces = "{" * 1200
+        unbalanced_brackets = r"\sqrt" + "[" * 1200 + "x"
+        for bad_expr in (deep_braces, unbalanced_braces, unbalanced_brackets):
+            with self.assertRaises(ValueError):
+                measure_mathjax_bbox(bad_expr)
+            with self.assertRaises(ValueError):
+                build_mathjax_strokes(bad_expr, x=0, y=0)
+
+        # Mixed nesting across {...}, \frac, \sqrt, \left...\right, pmatrix, and chained ^/_ scripts
+        mixed = "x"
+        for i in range(MAX_MATHJAX_DEPTH + 2):
+            kind = i % 6
+            if kind == 0:
+                mixed = "{" + mixed + "}"
+            elif kind == 1:
+                mixed = rf"\frac{{{mixed}}}{{1}}"
+            elif kind == 2:
+                mixed = rf"\sqrt{{{mixed}}}"
+            elif kind == 3:
+                mixed = rf"\left({mixed}\right)"
+            elif kind == 4:
+                mixed = rf"\begin{{pmatrix}}{mixed}\end{{pmatrix}}"
+            else:
+                mixed = rf"a^{{{mixed}}}" if i % 2 else rf"a_{{{mixed}}}"
+        with self.assertRaises(ValueError):
+            _parse_mathjax(mixed)
+
+        # Excessive \left...\right, \begin{pmatrix}...\end{pmatrix}, and chained scripts
+        deep_left = r"\left(" * (MAX_MATHJAX_DEPTH + 2) + "x" + r"\right)" * (MAX_MATHJAX_DEPTH + 2)
+        deep_mat = (
+            r"\begin{pmatrix}" * (MAX_MATHJAX_DEPTH + 2)
+            + "x"
+            + r"\end{pmatrix}" * (MAX_MATHJAX_DEPTH + 2)
+        )
+        deep_scripts = "a^{" * (MAX_MATHJAX_DEPTH + 2) + "x" + "}" * (MAX_MATHJAX_DEPTH + 2)
+        for bad_expr in (deep_left, deep_mat, deep_scripts):
+            with self.assertRaises(ValueError):
+                measure_mathjax_bbox(bad_expr)
+
+        # Defensive AST traversal checks on manually constructed deep ASTs
+        deep_ast = [("char", "x")]
+        for _ in range(MAX_MATHJAX_DEPTH + 1):
+            deep_ast = [("group", deep_ast)]
+        with self.assertRaises(ValueError):
+            _measure_bbox(deep_ast, 24.0)
+        with self.assertRaises(ValueError):
+            _is_xheight_only(deep_ast)
+
+        # CLI render catches ValueError cleanly, prints to stderr, returns non-zero, and writes no file
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "should_not_exist.png")
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = cli_main(["render", deep_braces, "-o", out_path])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("nesting depth", stderr_buf.getvalue().lower())
+            self.assertFalse(os.path.exists(out_path))
+
 
 if __name__ == "__main__":
     unittest.main()
