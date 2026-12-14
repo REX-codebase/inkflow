@@ -11,10 +11,12 @@ import (when a C compiler is available) and drives it via ``ctypes`` with:
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import math
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,6 +37,7 @@ _C_SOURCE = _NATIVE_DIR / "inkflow_core.c"
 _LIB_HANDLE: Optional[ctypes.CDLL] = None
 _LIB_TRIED: bool = False
 _LIB_ERROR: Optional[str] = None
+_TEMP_LIB_DIR: Optional[Path] = None
 
 # Pointer types for ctypes
 _U8_P = ctypes.POINTER(ctypes.c_uint8)
@@ -60,11 +63,39 @@ def _candidate_lib_paths() -> List[Path]:
     return paths
 
 
+def _is_safe_lib_dir(directory: Path) -> bool:
+    """Validate that a directory is safe for compiling or loading native libraries."""
+    if os.name != "posix":
+        return directory.is_dir() and not directory.is_symlink()
+    try:
+        st = os.lstat(directory)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if st.st_uid != os.getuid():
+        return False
+    if (st.st_mode & 0o022) != 0:
+        return False
+    return True
+
+
+def _cleanup_temp_lib_dir(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def _compile_native_lib(dst_path: Path) -> bool:
     if not _C_SOURCE.exists():
         return False
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = dst_path.with_suffix(dst_path.suffix + f".tmp.{os.getpid()}")
+    parent = dst_path.parent
+    if parent.is_symlink():
+        return False
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not _is_safe_lib_dir(parent):
+        return False
+
+    with tempfile.NamedTemporaryFile(dir=parent, suffix=dst_path.suffix, delete=False) as tmp_file:
+        tmp_out = Path(tmp_file.name)
 
     compilers: List[List[str]] = []
     if sys.platform == "win32":
@@ -82,20 +113,21 @@ def _compile_native_lib(dst_path: Path) -> bool:
             if shutil.which(cc):
                 compilers.append([cc, "-std=c11", "-O3", "-shared", "-fPIC", str(_C_SOURCE), "-o", str(tmp_out), "-lm"])
 
-    for cmd in compilers:
-        try:
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-            if res.returncode == 0 and tmp_out.exists():
-                os.replace(tmp_out, dst_path)
-                return True
-        except OSError:
-            pass
-        finally:
-            if tmp_out.exists():
-                try:
-                    tmp_out.unlink()
-                except OSError:
-                    pass
+    try:
+        for cmd in compilers:
+            try:
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+                if res.returncode == 0 and tmp_out.exists():
+                    os.replace(tmp_out, dst_path)
+                    return True
+            except OSError:
+                pass
+    finally:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
     return False
 
 
@@ -219,7 +251,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
 
 
 def _load_native_lib() -> Optional[ctypes.CDLL]:
-    global _LIB_HANDLE, _LIB_TRIED, _LIB_ERROR
+    global _LIB_HANDLE, _LIB_TRIED, _LIB_ERROR, _TEMP_LIB_DIR
     if _LIB_TRIED:
         return _LIB_HANDLE
     _LIB_TRIED = True
@@ -229,22 +261,44 @@ def _load_native_lib() -> Optional[ctypes.CDLL]:
 
     # 1. Try existing up-to-date binary
     for path in candidates:
-        if path.exists() and path.stat().st_mtime >= src_mtime:
-            try:
+        try:
+            if (
+                _is_safe_lib_dir(path.parent)
+                and not path.is_symlink()
+                and path.exists()
+                and path.stat().st_mtime >= src_mtime
+            ):
                 _LIB_HANDLE = _configure_signatures(ctypes.CDLL(str(path)))
                 return _LIB_HANDLE
-            except OSError as exc:
-                _LIB_ERROR = str(exc)
+        except OSError as exc:
+            _LIB_ERROR = str(exc)
 
-    # 2. Auto-compile into the first writable candidate path (or temp dir)
-    targets = list(candidates) + [Path(tempfile.gettempdir()) / "inkflow_native" / _shared_lib_name()]
-    for target in targets:
+    # 2. Auto-compile into the first writable safe candidate path
+    for target in candidates:
         try:
-            if _compile_native_lib(target):
+            if _compile_native_lib(target) and _is_safe_lib_dir(target.parent):
                 _LIB_HANDLE = _configure_signatures(ctypes.CDLL(str(target)))
                 return _LIB_HANDLE
         except OSError as exc:
             _LIB_ERROR = str(exc)
+
+    # 3. Fallback to a per-process private 0700 temp directory
+    temp_dir: Optional[Path] = None
+    try:
+        temp_dir = Path(tempfile.mkdtemp(prefix="inkflow_native_"))
+        if os.name == "posix":
+            os.chmod(temp_dir, 0o700)
+        target = temp_dir / _shared_lib_name()
+        if _compile_native_lib(target) and _is_safe_lib_dir(target.parent):
+            _LIB_HANDLE = _configure_signatures(ctypes.CDLL(str(target)))
+            _TEMP_LIB_DIR = temp_dir
+            atexit.register(_cleanup_temp_lib_dir, temp_dir)
+            return _LIB_HANDLE
+    except OSError as exc:
+        _LIB_ERROR = str(exc)
+
+    if temp_dir is not None:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
     return None
 
