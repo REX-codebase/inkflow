@@ -16,7 +16,23 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from ._ffmpeg import (
+    _reject_uri_scheme,
+    build_ffmpeg_command,
+    validate_local_input_path,
+)
+
 _BOOKMARK_RE = re.compile(r"""<bookmark\s+mark=["']([^"']+)["']\s*/>""")
+_SAFE_MOOD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
+def _validate_mood_key(mood: str) -> str:
+    if not isinstance(mood, str) or not _SAFE_MOOD_RE.match(mood):
+        raise ValueError(
+            f"Invalid mood key {mood!r}: must start with an alphanumeric character "
+            "and contain only ASCII letters, digits, underscores, or hyphens"
+        )
+    return mood
 
 
 def parse_bookmarks(text: str) -> Tuple[str, List[Tuple[str, float]]]:
@@ -57,16 +73,27 @@ def _write_silence_wav(path: Path, duration_s: float, sample_rate: int = 24000) 
     return path
 
 
-def _normalize_to_wav(src: Path, dst: Path, sample_rate: int = 24000, t_start: Optional[float] = None, t_end: Optional[float] = None) -> Path:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["ffmpeg", "-y"]
+def _normalize_to_wav(
+    src: Union[str, Path],
+    dst: Union[str, Path],
+    sample_rate: int = 24000,
+    t_start: Optional[float] = None,
+    t_end: Optional[float] = None,
+) -> Path:
+    pre_args: List[str] = []
     if t_start is not None:
-        cmd.extend(["-ss", str(t_start)])
+        pre_args.extend(["-ss", str(t_start)])
     if t_end is not None:
-        cmd.extend(["-to", str(t_end)])
-    cmd.extend(["-i", str(src), "-ac", "1", "-ar", str(sample_rate), str(dst)])
+        pre_args.extend(["-to", str(t_end)])
+    cmd, resolved_dst = build_ffmpeg_command(
+        inputs=[(pre_args, src)],
+        output_args=["-ac", "1", "-ar", str(sample_rate)],
+        output_path=dst,
+        allow_pipe=False,
+    )
+    resolved_dst.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return dst
+    return resolved_dst
 
 
 def _estimate_f0_autocorr(x: np.ndarray, sr: int, fmin: float = 75.0, fmax: float = 340.0) -> Tuple[np.ndarray, np.ndarray]:
@@ -152,20 +179,33 @@ def analyze_voice_clips(
     sample_rate: int = 24000,
 ) -> VoiceProfile:
     """Clean, normalize, and extract F0 pitch, WPM, and pause cadence for a speaker's mood clips."""
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
+    _reject_uri_scheme(str(out_dir), label="out_dir")
+    out_path = Path(out_dir).resolve()
     default_exagg = {"explainer": 0.55, "laugh_roast": 0.85, "equation_calm": 0.35, "hype_story": 0.75}
     moods: Dict[str, Dict[str, Any]] = {}
 
+    prepared: List[Tuple[str, Path, Path, List[str]]] = []
     for mood, src_clip in mood_clips.items():
-        src = Path(src_clip)
-        clean_wav = out_path / f"{mood}_24k.wav"
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", str(src),
+        _validate_mood_key(mood)
+        src = validate_local_input_path(src_clip, label=f"mood_clips[{mood!r}]")
+        clean_wav = (out_path / f"{mood}_24k.wav").resolve()
+        if clean_wav.parent != out_path:
+            raise ValueError(f"Invalid mood key {mood!r}: output path escapes out_dir")
+        cmd, clean_wav = build_ffmpeg_command(
+            inputs=[([], src)],
+            output_args=[
                 "-af", "highpass=f=70,loudnorm=I=-16:TP=-1.5:LRA=11",
-                "-ac", "1", "-ar", str(sample_rate), str(clean_wav),
+                "-ac", "1", "-ar", str(sample_rate),
             ],
+            output_path=clean_wav,
+            allow_pipe=False,
+        )
+        prepared.append((mood, src, clean_wav, cmd))
+
+    out_path.mkdir(parents=True, exist_ok=True)
+    for mood, src, clean_wav, cmd in prepared:
+        subprocess.run(
+            cmd,
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

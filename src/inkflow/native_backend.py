@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from ._ffmpeg import build_ffmpeg_command
 from .palette import INK
 
 Color = Tuple[float, float, float]
@@ -833,31 +834,37 @@ class NativeWhiteboardScene:
         speed: float = 1.0,
     ) -> Path:
         """Stream frames directly to ffmpeg to encode an H.264 MP4 (optionally muxing an audio track)."""
-        out = Path(out_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        self.reset()
         out_h = self.viewport_h if self.viewport_h is not None else self.H
         if speed <= 0.0:
             raise ValueError(f"speed must be > 0, got {speed}")
         n_draw = max(2, int(round(fps * (duration_s / speed))))
         n_hold = max(0, int(round(fps * hold_end_s)))
 
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-f", "rawvideo",
-            "-vcodec", "rawvideo",
-            "-pix_fmt", "bgra",
-            "-s", f"{self.W}x{out_h}",
-            "-r", str(fps),
-            "-i", "-",
+        inputs: List[Tuple[Sequence[str], Optional[Union[str, Path]]]] = [
+            (
+                [
+                    "-f", "rawvideo",
+                    "-vcodec", "rawvideo",
+                    "-pix_fmt", "bgra",
+                    "-s", f"{self.W}x{out_h}",
+                    "-r", str(fps),
+                ],
+                None,
+            )
         ]
+        output_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)]
         if audio_path is not None:
-            cmd.extend(["-i", str(audio_path)])
-        cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)])
-        if audio_path is not None:
-            cmd.extend(["-c:a", "aac", "-shortest"])
-        cmd.append(str(out))
+            inputs.append(([], audio_path))
+            output_args.extend(["-c:a", "aac", "-shortest"])
+
+        cmd, out = build_ffmpeg_command(
+            inputs=inputs,
+            output_args=output_args,
+            output_path=out_path,
+            allow_pipe=True,
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self.reset()
 
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         assert proc.stdin is not None

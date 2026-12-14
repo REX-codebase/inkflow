@@ -10,6 +10,7 @@ import cairo
 import cv2
 import numpy as np
 
+from ._ffmpeg import build_ffmpeg_command
 from .geometry import stroke_length
 from .native_backend import NativeWhiteboardScene, native_available
 from .surface import (
@@ -381,31 +382,37 @@ class IncrementalWhiteboardScene:
                 offset_y_fn=offset_y_fn,
                 speed=speed,
             )
-        out = Path(out_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        self.reset()
         out_h = self.viewport_h if self.viewport_h is not None else self.H
         if speed <= 0.0:
             raise ValueError(f"speed must be > 0, got {speed}")
         n_draw = max(2, int(round(fps * (duration_s / speed))))
         n_hold = max(0, int(round(fps * hold_end_s)))
 
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-f", "rawvideo",
-            "-vcodec", "rawvideo",
-            "-pix_fmt", "bgra",
-            "-s", f"{self.W}x{out_h}",
-            "-r", str(fps),
-            "-i", "-",
+        inputs: List[Tuple[Sequence[str], Optional[Union[str, Path]]]] = [
+            (
+                [
+                    "-f", "rawvideo",
+                    "-vcodec", "rawvideo",
+                    "-pix_fmt", "bgra",
+                    "-s", f"{self.W}x{out_h}",
+                    "-r", str(fps),
+                ],
+                None,
+            )
         ]
+        output_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)]
         if audio_path is not None:
-            cmd.extend(["-i", str(audio_path)])
-        cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)])
-        if audio_path is not None:
-            cmd.extend(["-c:a", "aac", "-shortest"])
-        cmd.append(str(out))
+            inputs.append(([], audio_path))
+            output_args.extend(["-c:a", "aac", "-shortest"])
+
+        cmd, out = build_ffmpeg_command(
+            inputs=inputs,
+            output_args=output_args,
+            output_path=out_path,
+            allow_pipe=True,
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self.reset()
 
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         assert proc.stdin is not None

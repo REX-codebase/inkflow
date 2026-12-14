@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 import cv2
 import numpy as np
 
+from ._ffmpeg import build_ffmpeg_command, validate_local_input_path, validate_local_output_path
 from .doodles import (
     build_circle_loop_strokes,
     build_curly_brace_strokes,
@@ -956,7 +957,12 @@ class WebpageCanvas:
         voiceover: Optional[Union[str, Path]] = None,
     ) -> Path:
         """Render the full animated roast/annotation video to H.264 MP4 with procedural SFX & optional voiceover."""
-        out = Path(out_path)
+        out = validate_local_output_path(out_path, label="output path")
+        validated_voiceover = (
+            validate_local_input_path(voiceover, label="voiceover")
+            if voiceover is not None
+            else None
+        )
         out.parent.mkdir(parents=True, exist_ok=True)
         tl = self._compile_timeline()
         total_video_s = tl["total_dur"] / speed + hold_end_s
@@ -969,34 +975,43 @@ class WebpageCanvas:
                     scaled_track.add(ev.time_s / speed, ev.kind, gain=ev.gain)
                 sfx_wav = scaled_track.render_wav(Path(tmp) / "roast_sfx.wav", total_duration_s=total_video_s + 0.5)
 
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-f", "rawvideo",
-                "-vcodec", "rawvideo",
-                "-pix_fmt", "bgra",
-                "-s", f"{self.width}x{self.height}",
-                "-r", str(fps),
-                "-i", "-",
+            inputs: List[Tuple[Sequence[str], Optional[Union[str, Path]]]] = [
+                (
+                    [
+                        "-f", "rawvideo",
+                        "-vcodec", "rawvideo",
+                        "-pix_fmt", "bgra",
+                        "-s", f"{self.width}x{self.height}",
+                        "-r", str(fps),
+                    ],
+                    None,
+                )
             ]
 
-            if voiceover is not None and sfx_wav is not None:
-                cmd.extend(["-i", str(voiceover), "-i", str(sfx_wav)])
-                cmd.extend([
+            if validated_voiceover is not None and sfx_wav is not None:
+                inputs.extend([([], validated_voiceover), ([], sfx_wav)])
+                output_args = [
                     "-filter_complex", "[1:a]volume=1.0[vo];[2:a]volume=0.52[fx];[vo][fx]amix=inputs=2:duration=longest:dropout_transition=0[aout]",
                     "-map", "0:v:0",
                     "-map", "[aout]",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf),
                     "-c:a", "aac", "-b:a", "192k", "-shortest",
-                ])
-            elif voiceover is not None:
-                cmd.extend(["-i", str(voiceover), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-c:a", "aac", "-shortest"])
+                ]
+            elif validated_voiceover is not None:
+                inputs.append(([], validated_voiceover))
+                output_args = ["-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-c:a", "aac", "-shortest"]
             elif sfx_wav is not None:
-                cmd.extend(["-i", str(sfx_wav), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-c:a", "aac", "-b:a", "192k", "-shortest"])
+                inputs.append(([], sfx_wav))
+                output_args = ["-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-c:a", "aac", "-b:a", "192k", "-shortest"]
             else:
-                cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)])
+                output_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)]
 
-            cmd.append(str(out))
+            cmd, out = build_ffmpeg_command(
+                inputs=inputs,
+                output_args=output_args,
+                output_path=out,
+                allow_pipe=True,
+            )
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             assert proc.stdin is not None
             for frame in self.iter_frames(fps=fps, hold_end_s=hold_end_s, speed=speed):
