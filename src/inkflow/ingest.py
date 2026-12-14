@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import math
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -16,6 +17,12 @@ from PIL import Image, ImageDraw, ImageFont
 from .geometry import _hash_noise
 from .native_backend import create_notebook_paper_native, native_available
 from .surface import create_notebook_paper_surface
+
+MAX_STAGE_HEIGHT: int = 16_000
+MAX_IMAGE_PIXELS: int = 40_000_000
+MAX_PDF_PAGES: int = 25
+MAX_PDF_TOTAL_HEIGHT: int = 16_000
+MAX_PDF_RENDER_SCALE: float = 20.0
 
 
 @dataclass(frozen=True)
@@ -225,14 +232,27 @@ def compose_split_stage_16x9(
     chrome_h: int = 56,
     ruled_margin: bool = True,
     seed: int = 42,
+    max_stage_height: int = MAX_STAGE_HEIGHT,
 ) -> Tuple[np.ndarray, int]:
     """Compose a ``(total_H, width, 4)`` BGRA split-stage buffer (left browser + right rag-paper margin)."""
+    if max_stage_height <= 0:
+        raise ValueError(f"max_stage_height must be positive, got {max_stage_height}")
     dh, dw = doc_bgra.shape[:2]
+    if dw <= 0 or dh <= 0:
+        raise ValueError(f"Document image must have positive dimensions, got {dw}x{dh}")
     if dw != stage_w:
         new_h = max(1, int(round(dh * (stage_w / float(dw)))))
+        if new_h > max_stage_height:
+            raise ValueError(
+                f"Scaled document height ({new_h}px) exceeds max_stage_height ({max_stage_height}px)"
+            )
         doc_bgra = cv2.resize(doc_bgra, (stage_w, new_h), interpolation=cv2.INTER_AREA)
         dh = new_h
 
+    if dh > max_stage_height:
+        raise ValueError(
+            f"Document height ({dh}px) exceeds max_stage_height ({max_stage_height}px)"
+        )
     total_h = max(1080, dh + chrome_h)
     margin_w = max(120, width - stage_w)
     full = np.full((total_h, width, 4), 255, dtype=np.uint8)
@@ -493,93 +513,206 @@ def ingest_pdf(
     stage_w: int = 1260,
     pages: Optional[Sequence[int]] = None,
     page_gap: int = 20,
+    max_pages: int = MAX_PDF_PAGES,
+    max_total_height: int = MAX_PDF_TOTAL_HEIGHT,
+    max_render_scale: float = MAX_PDF_RENDER_SCALE,
 ) -> Tuple[np.ndarray, TextSpanIndex]:
     """Render PDF pages via ``pypdfium2`` and extract word bounding boxes from the PDF text layer."""
+    if stage_w <= 0:
+        raise ValueError(f"stage_w must be positive, got {stage_w}")
+    if page_gap < 0:
+        raise ValueError(f"page_gap must be non-negative, got {page_gap}")
+    if max_pages <= 0:
+        raise ValueError(f"max_pages must be positive, got {max_pages}")
+    if max_total_height <= 0:
+        raise ValueError(f"max_total_height must be positive, got {max_total_height}")
+    if not math.isfinite(max_render_scale) or max_render_scale <= 0.0:
+        raise ValueError(f"max_render_scale must be a positive finite number, got {max_render_scale}")
+
     import pypdfium2 as pdfium
 
     doc = pdfium.PdfDocument(str(pdf_path))
-    n_pages = len(doc)
-    indices = list(pages) if pages is not None else list(range(n_pages))
+    try:
+        n_pages = len(doc)
+        indices = list(pages) if pages is not None else list(range(n_pages))
+        valid_indices = [p_idx for p_idx in indices if 0 <= p_idx < n_pages]
 
-    rendered: List[np.ndarray] = []
-    all_spans: List[TextSpan] = []
-    cur_y = 0.0
+        if len(valid_indices) > max_pages:
+            raise ValueError(
+                f"PDF page count ({len(valid_indices)}) exceeds max_pages ({max_pages})"
+            )
+        if not valid_indices:
+            raise ValueError(f"No valid pages rendered from {pdf_path}")
 
-    for p_idx in indices:
-        if p_idx < 0 or p_idx >= n_pages:
-            continue
-        page = doc[p_idx]
-        pw, ph = page.get_size()
-        scale = stage_w / max(1.0, float(pw))
-        pil_img = page.render(scale=scale).to_pil().convert("RGBA")
-        if pil_img.width != stage_w:
-            new_h = max(1, int(round(pil_img.height * (stage_w / float(pil_img.width)))))
-            pil_img = pil_img.resize((stage_w, new_h), Image.Resampling.LANCZOS)
-        bgra = cv2.cvtColor(np.asarray(pil_img, dtype=np.uint8), cv2.COLOR_RGBA2BGRA)
-        img_h = bgra.shape[0]
+        # Pre-flight validation: inspect all page sizes, render scales, and cumulative height
+        # BEFORE calling page.render() or allocating any bitmap buffers.
+        page_specs: List[Tuple[int, float, float, float]] = []
+        est_total_h = 0
+        for idx_pos, p_idx in enumerate(valid_indices):
+            page = doc[p_idx]
+            pw, ph = page.get_size()
+            pw_f = float(pw)
+            ph_f = float(ph)
+            if not (math.isfinite(pw_f) and math.isfinite(ph_f)) or pw_f <= 0.0 or ph_f <= 0.0:
+                raise ValueError(f"PDF page {p_idx} has invalid dimensions ({pw_f}x{ph_f})")
+            scale = stage_w / pw_f
+            if not math.isfinite(scale) or scale > max_render_scale:
+                raise ValueError(
+                    f"PDF page {p_idx} render scale ({scale:.2f}x) exceeds max_render_scale ({max_render_scale:.2f}x)"
+                )
+            est_h = max(1, int(round(ph_f * scale)))
+            est_total_h += est_h + (page_gap if idx_pos > 0 else 0)
+            if est_total_h > max_total_height:
+                raise ValueError(
+                    f"PDF cumulative height ({est_total_h}px) exceeds max_total_height ({max_total_height}px)"
+                )
+            page_specs.append((p_idx, pw_f, ph_f, scale))
 
-        # Extract word bounding boxes from PDF textpage
-        try:
-            tp = page.get_textpage()
-            full_txt = tp.get_text_range()
-            n_chars = len(full_txt)
-            word_chars: List[str] = []
-            w_x0, w_y0, w_x1, w_y1 = 1e9, 1e9, -1e9, -1e9
-            for ci in range(n_chars):
-                ch = full_txt[ci]
-                if ch.isspace():
-                    if word_chars and w_x1 > w_x0:
-                        all_spans.append(TextSpan("".join(word_chars), w_x0, cur_y + w_y0, w_x1, cur_y + w_y1))
-                    word_chars.clear()
-                    w_x0, w_y0, w_x1, w_y1 = 1e9, 1e9, -1e9, -1e9
-                    continue
-                try:
-                    l, b, r, t = tp.get_charbox(ci)
-                    px0 = l * scale
-                    px1 = r * scale
-                    py0 = (ph - t) * scale
-                    py1 = (ph - b) * scale
-                    w_x0 = min(w_x0, px0)
-                    w_y0 = min(w_y0, py0)
-                    w_x1 = max(w_x1, px1)
-                    w_y1 = max(w_y1, py1)
-                except Exception:
-                    pass
-                word_chars.append(ch)
-            if word_chars and w_x1 > w_x0:
-                all_spans.append(TextSpan("".join(word_chars), w_x0, cur_y + w_y0, w_x1, cur_y + w_y1))
-        except Exception:
-            pass
+        rendered: List[np.ndarray] = []
+        all_spans: List[TextSpan] = []
+        cur_y = 0.0
+        actual_total_h = 0
 
-        rendered.append(bgra)
-        cur_y += img_h + page_gap
+        for idx_pos, (p_idx, _pw, ph, scale) in enumerate(page_specs):
+            page = doc[p_idx]
+            pil_img = page.render(scale=scale).to_pil().convert("RGBA")
+            if pil_img.width != stage_w:
+                new_h = max(1, int(round(pil_img.height * (stage_w / float(pil_img.width)))))
+                projected_h = actual_total_h + new_h + (page_gap if idx_pos > 0 else 0)
+                if projected_h > max_total_height:
+                    raise ValueError(
+                        f"PDF rendered height ({projected_h}px) exceeds max_total_height ({max_total_height}px)"
+                    )
+                pil_img = pil_img.resize((stage_w, new_h), Image.Resampling.LANCZOS)
+            bgra = cv2.cvtColor(np.asarray(pil_img, dtype=np.uint8), cv2.COLOR_RGBA2BGRA)
+            img_h = bgra.shape[0]
+            actual_total_h += img_h + (page_gap if idx_pos > 0 else 0)
+            if actual_total_h > max_total_height:
+                raise ValueError(
+                    f"PDF cumulative rendered height ({actual_total_h}px) exceeds max_total_height ({max_total_height}px)"
+                )
 
-    if not rendered:
-        raise ValueError(f"No valid pages rendered from {pdf_path}")
+            # Extract word bounding boxes from PDF textpage
+            try:
+                tp = page.get_textpage()
+                full_txt = tp.get_text_range()
+                n_chars = len(full_txt)
+                word_chars: List[str] = []
+                w_x0, w_y0, w_x1, w_y1 = 1e9, 1e9, -1e9, -1e9
+                for ci in range(n_chars):
+                    ch = full_txt[ci]
+                    if ch.isspace():
+                        if word_chars and w_x1 > w_x0:
+                            all_spans.append(TextSpan("".join(word_chars), w_x0, cur_y + w_y0, w_x1, cur_y + w_y1))
+                        word_chars.clear()
+                        w_x0, w_y0, w_x1, w_y1 = 1e9, 1e9, -1e9, -1e9
+                        continue
+                    try:
+                        l, b, r, t = tp.get_charbox(ci)
+                        px0 = l * scale
+                        px1 = r * scale
+                        py0 = (ph - t) * scale
+                        py1 = (ph - b) * scale
+                        w_x0 = min(w_x0, px0)
+                        w_y0 = min(w_y0, py0)
+                        w_x1 = max(w_x1, px1)
+                        w_y1 = max(w_y1, py1)
+                    except Exception:
+                        pass
+                    word_chars.append(ch)
+                if word_chars and w_x1 > w_x0:
+                    all_spans.append(TextSpan("".join(word_chars), w_x0, cur_y + w_y0, w_x1, cur_y + w_y1))
+            except Exception:
+                pass
 
-    total_h = sum(r.shape[0] for r in rendered) + page_gap * max(0, len(rendered) - 1)
-    out = np.full((total_h, stage_w, 4), 232, dtype=np.uint8)
-    out[:, :, 3] = 255
-    y = 0
-    for r in rendered:
-        h = r.shape[0]
-        out[y : y + h, :, :] = r
-        y += h + page_gap
-    return out, TextSpanIndex(all_spans)
+            rendered.append(bgra)
+            cur_y += img_h + page_gap
+
+        total_h = sum(r.shape[0] for r in rendered) + page_gap * max(0, len(rendered) - 1)
+        if total_h > max_total_height:
+            raise ValueError(
+                f"PDF total height ({total_h}px) exceeds max_total_height ({max_total_height}px)"
+            )
+        out = np.full((total_h, stage_w, 4), 232, dtype=np.uint8)
+        out[:, :, 3] = 255
+        y = 0
+        for r in rendered:
+            h = r.shape[0]
+            out[y : y + h, :, :] = r
+            y += h + page_gap
+        return out, TextSpanIndex(all_spans)
+    finally:
+        if hasattr(doc, "close"):
+            doc.close()
+
+
+def _validate_image_dimensions(
+    w: int,
+    h: int,
+    stage_w: int,
+    max_height: int,
+    max_pixels: int,
+) -> int:
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Image must have positive dimensions, got {w}x{h}")
+    src_pixels = w * h
+    if src_pixels > max_pixels:
+        raise ValueError(
+            f"Image pixel count ({w}x{h} = {src_pixels:,}) exceeds max_pixels ({max_pixels:,})"
+        )
+    scale = stage_w / float(w)
+    new_h = max(1, int(round(h * scale)))
+    if new_h > max_height:
+        raise ValueError(
+            f"Scaled image height ({new_h}px from {w}x{h} to width {stage_w}px) exceeds max_height ({max_height}px)"
+        )
+    dst_pixels = stage_w * new_h
+    if dst_pixels > max_pixels:
+        raise ValueError(
+            f"Scaled image pixel count ({stage_w}x{new_h} = {dst_pixels:,}) exceeds max_pixels ({max_pixels:,})"
+        )
+    return new_h
 
 
 def ingest_image(
     img_path: Union[str, Path],
     stage_w: int = 1260,
     ocr: bool = True,
+    max_height: int = MAX_STAGE_HEIGHT,
+    max_pixels: int = MAX_IMAGE_PIXELS,
 ) -> Tuple[np.ndarray, TextSpanIndex]:
     """Load a PNG/JPG screenshot, scale to ``stage_w``, and optionally OCR word boxes."""
-    bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+    if stage_w <= 0:
+        raise ValueError(f"stage_w must be positive, got {stage_w}")
+    if max_height <= 0:
+        raise ValueError(f"max_height must be positive, got {max_height}")
+    if max_pixels <= 0:
+        raise ValueError(f"max_pixels must be positive, got {max_pixels}")
+
+    path = Path(img_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Cannot read image: {img_path}")
+
+    # Inspect header dimensions lazily via Pillow before full decoding / OpenCV allocation.
+    try:
+        with Image.open(path) as im:
+            hdr_w, hdr_h = im.size
+        _validate_image_dimensions(hdr_w, hdr_h, stage_w, max_height, max_pixels)
+    except Image.DecompressionBombError as exc:
+        raise ValueError(
+            f"Image pixel count exceeds safety limit (max_pixels={max_pixels:,})"
+        ) from exc
+    except ValueError:
+        raise
+    except Exception:
+        # Fall through to cv2.imread for any format Pillow cannot inspect.
+        pass
+
+    bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if bgr is None:
         raise FileNotFoundError(f"Cannot read image: {img_path}")
     h, w = bgr.shape[:2]
-    scale = stage_w / float(w)
-    new_h = max(1, int(round(h * scale)))
+    new_h = _validate_image_dimensions(w, h, stage_w, max_height, max_pixels)
     resized = cv2.resize(bgr, (stage_w, new_h), interpolation=cv2.INTER_AREA)
     bgra = cv2.cvtColor(resized, cv2.COLOR_BGR2BGRA)
 
