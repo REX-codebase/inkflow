@@ -470,9 +470,16 @@ def _matrix_layout(
     rows: List[List[List[ASTNode]]],
     size: float,
     _depth: int = 0,
+    bbox_memo: Optional[Dict[Tuple[int, float], BBox]] = None,
+    matrix_memo: Optional[Dict[Tuple[int, float], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Compute exact shared geometry for a 2D matrix so _measure_bbox & emit match identically."""
     _check_depth(_depth)
+    if matrix_memo is not None:
+        mkey = (id(rows), size)
+        cached = matrix_memo.get(mkey)
+        if cached is not None:
+            return cached
     c_sz = size * _LAYOUT["mat_cell_scale"]
     n_rows = len(rows)
     n_cols = max((len(r) for r in rows), default=1)
@@ -485,7 +492,13 @@ def _matrix_layout(
         row_bbs: List[BBox] = []
         for c_idx in range(n_cols):
             cell_ast = row[c_idx] if c_idx < len(row) else []
-            bb = _measure_bbox(cell_ast, c_sz, _depth=_depth + 1)
+            bb = _measure_bbox(
+                cell_ast,
+                c_sz,
+                _depth=_depth + 1,
+                bbox_memo=bbox_memo,
+                matrix_memo=matrix_memo,
+            )
             row_bbs.append(bb)
             if bb.width > col_w[c_idx]:
                 col_w[c_idx] = bb.width
@@ -532,7 +545,7 @@ def _matrix_layout(
 
     y_top = top_inner - pad_y
     y_bot = top_inner + total_inner_h + pad_y
-    return {
+    res = {
         "c_sz": c_sz,
         "n_rows": n_rows,
         "n_cols": n_cols,
@@ -550,6 +563,9 @@ def _matrix_layout(
         "y_top": y_top,
         "y_bot": y_bot,
     }
+    if matrix_memo is not None:
+        matrix_memo[mkey] = res
+    return res
 
 
 def _accent_geometry(
@@ -575,9 +591,22 @@ def _accent_geometry(
     return ay, min(bb.top, ay - size * 0.10)
 
 
-def _measure_bbox(nodes: List[ASTNode], size: float, _depth: int = 0) -> BBox:
+def _measure_bbox(
+    nodes: List[ASTNode],
+    size: float,
+    _depth: int = 0,
+    bbox_memo: Optional[Dict[Tuple[int, float], BBox]] = None,
+    matrix_memo: Optional[Dict[Tuple[int, float], Dict[str, Any]]] = None,
+) -> BBox:
     """Measure exact horizontal width and vertical (top, bottom) extents relative to cap-top 0."""
     _check_depth(_depth)
+    if not nodes:
+        return BBox(0.0, 0.0, size)
+    if bbox_memo is not None:
+        bkey = (id(nodes), size)
+        cached = bbox_memo.get(bkey)
+        if cached is not None:
+            return cached
     cur_w = 0.0
     max_w = 0.0
     line_y = 0.0
@@ -599,19 +628,19 @@ def _measure_bbox(nodes: List[ASTNode], size: float, _depth: int = 0) -> BBox:
             cur_w += node[1] * size
         elif kind in ('group', 'bold', 'color', 'anchor'):
             sub = node[1] if kind in ('group', 'bold') else node[2]
-            bb = _measure_bbox(sub, size, _depth=_depth + 1)
+            bb = _measure_bbox(sub, size, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
             cur_w += bb.width
             top = min(top, line_y + bb.top)
             bottom = max(bottom, line_y + bb.bottom)
         elif kind == 'accent':
             akind, body = node[1], node[2]
-            bb = _measure_bbox(body, size, _depth=_depth + 1)
+            bb = _measure_bbox(body, size, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
             _, acc_top = _accent_geometry(akind, body, bb, size, _depth=_depth)
             cur_w += bb.width
             top = min(top, line_y + acc_top)
             bottom = max(bottom, line_y + bb.bottom)
         elif kind == 'boxed':
-            bb = _measure_bbox(node[1], size, _depth=_depth + 1)
+            bb = _measure_bbox(node[1], size, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
             pad_x = size * _LAYOUT["boxed_pad_x"]
             pad_y = size * _LAYOUT["boxed_pad_y"]
             cur_w += bb.width + 2.0 * pad_x
@@ -620,17 +649,23 @@ def _measure_bbox(nodes: List[ASTNode], size: float, _depth: int = 0) -> BBox:
         elif kind == 'sqrt':
             body = node[1]
             idx_nodes = node[2] if len(node) > 2 else None
-            bb = _measure_bbox(body, size, _depth=_depth + 1)
+            bb = _measure_bbox(body, size, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
             idx_extra = 0.0
             if idx_nodes:
-                idx_bb = _measure_bbox(idx_nodes, size * _LAYOUT["sqrt_idx_scale"], _depth=_depth + 1)
+                idx_bb = _measure_bbox(
+                    idx_nodes,
+                    size * _LAYOUT["sqrt_idx_scale"],
+                    _depth=_depth + 1,
+                    bbox_memo=bbox_memo,
+                    matrix_memo=matrix_memo,
+                )
                 idx_extra = max(0.0, idx_bb.width - size * _LAYOUT["sqrt_hook_w"] * 0.42)
             cur_w += idx_extra + size * _LAYOUT["sqrt_hook_w"] + bb.width + size * _LAYOUT["sqrt_pad_r"]
             top = min(top, line_y + bb.top - size * _LAYOUT["sqrt_pad_top"])
             bottom = max(bottom, line_y + bb.bottom)
         elif kind == 'delim':
             ld, rd, inner = node[1], node[2], node[3]
-            bb = _measure_bbox(inner, size, _depth=_depth + 1)
+            bb = _measure_bbox(inner, size, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
             pad_x = size * _LAYOUT["delim_pad_x"]
             pad_y = size * _LAYOUT["delim_pad_y"]
             lw = _delim_width(ld, size)
@@ -639,14 +674,29 @@ def _measure_bbox(nodes: List[ASTNode], size: float, _depth: int = 0) -> BBox:
             top = min(top, line_y + bb.top - pad_y)
             bottom = max(bottom, line_y + bb.bottom + pad_y)
         elif kind == 'matrix':
-            ml = _matrix_layout(node[1], node[2], size, _depth=_depth)
+            ml = _matrix_layout(
+                node[1],
+                node[2],
+                size,
+                _depth=_depth,
+                bbox_memo=bbox_memo,
+                matrix_memo=matrix_memo,
+            )
             cur_w += ml["total_w"]
             top = min(top, line_y + ml["y_top"])
             bottom = max(bottom, line_y + ml["y_bot"])
         elif kind == 'scripts':
             sc_sz = size * _LAYOUT["script_scale"]
-            bb1 = _measure_bbox(node[1], sc_sz, _depth=_depth + 1) if node[1] else None
-            bb2 = _measure_bbox(node[2], sc_sz, _depth=_depth + 1) if node[2] else None
+            bb1 = (
+                _measure_bbox(node[1], sc_sz, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
+                if node[1]
+                else None
+            )
+            bb2 = (
+                _measure_bbox(node[2], sc_sz, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
+                if node[2]
+                else None
+            )
             sw1 = bb1.width if bb1 else 0.0
             sw2 = bb2.width if bb2 else 0.0
             cur_w += max(sw1, sw2) + size * _LAYOUT["script_pad_x"]
@@ -656,15 +706,23 @@ def _measure_bbox(nodes: List[ASTNode], size: float, _depth: int = 0) -> BBox:
                 top = min(top, line_y - size * 0.24 + bb2.top)
         elif kind == 'frac':
             f_sz = size * _LAYOUT["frac_scale"]
-            bb1 = _measure_bbox(node[1], f_sz, _depth=_depth + 1)
-            bb2 = _measure_bbox(node[2], f_sz, _depth=_depth + 1)
+            bb1 = _measure_bbox(node[1], f_sz, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
+            bb2 = _measure_bbox(node[2], f_sz, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
             cur_w += max(bb1.width, bb2.width) + size * (_LAYOUT["frac_inner_pad"] + _LAYOUT["frac_after_pad"])
             top = min(top, line_y - size * 0.42 + bb1.top)
             bottom = max(bottom, line_y + size * 0.66 + bb2.bottom)
         elif kind == 'xarrow':
             l_sz = size * _LAYOUT["xarrow_label_scale"]
-            bba = _measure_bbox(node[2], l_sz, _depth=_depth + 1) if node[2] else None
-            bbb = _measure_bbox(node[3], l_sz, _depth=_depth + 1) if node[3] else None
+            bba = (
+                _measure_bbox(node[2], l_sz, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
+                if node[2]
+                else None
+            )
+            bbb = (
+                _measure_bbox(node[3], l_sz, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
+                if node[3]
+                else None
+            )
             wa = bba.width if bba else 0.0
             wb = bbb.width if bbb else 0.0
             arrow_w = max(size * _LAYOUT["xarrow_min_w"], max(wa, wb) + size * _LAYOUT["xarrow_label_pad"])
@@ -675,7 +733,7 @@ def _measure_bbox(nodes: List[ASTNode], size: float, _depth: int = 0) -> BBox:
                 bottom = max(bottom, line_y + size * 0.54 + size * 0.28 + bbb.bottom)
         elif kind == 'vbond':
             btype, body_n = node[1], node[2]
-            bb = _measure_bbox(body_n, size * 0.92, _depth=_depth + 1)
+            bb = _measure_bbox(body_n, size * 0.92, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
             blen = size * 0.78
             if btype in ('upbond', 'updouble'):
                 y_top = -size * 0.06 - blen
@@ -683,12 +741,21 @@ def _measure_bbox(nodes: List[ASTNode], size: float, _depth: int = 0) -> BBox:
             else:
                 y_bot = size * 1.06 + blen
                 bottom = max(bottom, line_y + y_bot + size * 0.10 + bb.bottom)
-    return BBox(max(max_w, cur_w), top, bottom)
+    res = BBox(max(max_w, cur_w), top, bottom)
+    if bbox_memo is not None:
+        bbox_memo[bkey] = res
+    return res
 
 
-def _measure_nodes(nodes: List[ASTNode], size: float, _depth: int = 0) -> float:
+def _measure_nodes(
+    nodes: List[ASTNode],
+    size: float,
+    _depth: int = 0,
+    bbox_memo: Optional[Dict[Tuple[int, float], BBox]] = None,
+    matrix_memo: Optional[Dict[Tuple[int, float], Dict[str, Any]]] = None,
+) -> float:
     """Measure exact horizontal width of a parsed MathJax AST at the given size."""
-    return _measure_bbox(nodes, size, _depth=_depth).width
+    return _measure_bbox(nodes, size, _depth=_depth, bbox_memo=bbox_memo, matrix_memo=matrix_memo).width
 
 
 def _emit_tall_delim(
@@ -770,8 +837,27 @@ def _emit_tall_delim(
     return [{"pts": add_hand_wobble(pts, 0.35, seed), "color": color, "width": sw}]
 
 
-def build_mathjax_strokes(
+def _parse_and_fit_mathjax(
     expr: str,
+    size: float,
+    max_w: Optional[float] = None,
+) -> Tuple[List[ASTNode], float, BBox, Dict[Tuple[int, float], BBox], Dict[Tuple[int, float], Dict[str, Any]]]:
+    """Parse ``expr`` once, measure at ``size``, and re-measure at ``eff_size`` only if wider than ``max_w``."""
+    ast = _parse_mathjax(expr)
+    bbox_memo: Dict[Tuple[int, float], BBox] = {}
+    matrix_memo: Dict[Tuple[int, float], Dict[str, Any]] = {}
+    bb = _measure_bbox(ast, size, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
+    eff_size = size
+    if max_w is not None and bb.width > max_w and bb.width > 1e-6:
+        eff_size = size * (max_w / bb.width)
+        bbox_memo = {}
+        matrix_memo = {}
+        bb = _measure_bbox(ast, eff_size, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
+    return ast, eff_size, bb, bbox_memo, matrix_memo
+
+
+def _build_mathjax_strokes_from_ast(
+    ast: List[ASTNode],
     x: float,
     y: float,
     size: float = 32,
@@ -780,22 +866,16 @@ def build_mathjax_strokes(
     slant: float = -0.08,
     seed: int = 10,
     anchors: Optional[Dict[str, Anchor]] = None,
+    bbox_memo: Optional[Dict[Tuple[int, float], BBox]] = None,
+    matrix_memo: Optional[Dict[Tuple[int, float], Dict[str, Any]]] = None,
 ) -> Tuple[List[StrokeDict], float, Dict[str, Anchor]]:
-    """Parse a MathJax/LaTeX string and build hand-drawn single-stroke paths in left-to-right order.
-
-    Coordinate convention:
-        ``y`` is the **cap-top** (top edge) of the main text line, whereas
-        ``draw_organic_highlighter_progressive`` takes ``y_mid`` (vertical center).
-        Use ``measure_mathjax_bbox(expr, size).y_mid(y)`` to align a highlighter,
-        or use ``NotebookCanvas.math(..., highlight=HL_YELLOW)`` for automatic alignment.
-
-    Returns ``(strokes_list, total_width, anchors_dict)``.
-    Each stroke is ``{"pts": [...], "color": (r, g, b), "width": float}``.
-    Each anchor is an ``Anchor(cx, cy, x0, y0, x1, y1)`` NamedTuple.
-    """
+    """Build hand-drawn strokes from a pre-parsed MathJax AST with memoized subtree measurements."""
     if anchors is None:
         anchors = {}
-    ast = _parse_mathjax(expr)
+    if bbox_memo is None:
+        bbox_memo = {}
+    if matrix_memo is None:
+        matrix_memo = {}
     strokes: List[StrokeDict] = []
     state: Dict[str, Any] = {
         "ci": 0,
@@ -844,14 +924,14 @@ def build_mathjax_strokes(
             elif kind == 'anchor':
                 aname = node[1]
                 x0 = cx
-                bb = _measure_bbox(node[2], cur_size, _depth=_depth + 1)
+                bb = _measure_bbox(node[2], cur_size, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
                 cx = emit(node[2], cx, cy, cur_size, cur_color, cur_width, _depth=_depth + 1)
                 y0_a = cy + bb.top
                 y1_a = cy + bb.bottom
                 anchors[aname] = Anchor(0.5 * (x0 + cx), 0.5 * (y0_a + y1_a), x0, y0_a, cx, y1_a)
             elif kind == 'accent':
                 akind, body = node[1], node[2]
-                bb = _measure_bbox(body, cur_size, _depth=_depth + 1)
+                bb = _measure_bbox(body, cur_size, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
                 x0 = cx
                 cx = emit(body, cx, cy, cur_size, cur_color, cur_width, _depth=_depth + 1)
                 w_child = max(cur_size * 0.34, cx - x0)
@@ -892,7 +972,7 @@ def build_mathjax_strokes(
             elif kind == 'boxed':
                 pad_x = cur_size * _LAYOUT["boxed_pad_x"]
                 pad_y = cur_size * _LAYOUT["boxed_pad_y"]
-                bb = _measure_bbox(node[1], cur_size, _depth=_depth + 1)
+                bb = _measure_bbox(node[1], cur_size, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
                 bx0 = cx
                 cx += pad_x
                 cx = emit(node[1], cx, cy, cur_size, cur_color, cur_width, _depth=_depth + 1)
@@ -913,7 +993,7 @@ def build_mathjax_strokes(
             elif kind == 'sqrt':
                 body = node[1]
                 idx_nodes = node[2] if len(node) > 2 else None
-                bb = _measure_bbox(body, cur_size, _depth=_depth + 1)
+                bb = _measure_bbox(body, cur_size, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
                 hook_w = cur_size * _LAYOUT["sqrt_hook_w"]
                 pad_r = cur_size * _LAYOUT["sqrt_pad_r"]
                 top_y = cy + bb.top - cur_size * _LAYOUT["sqrt_pad_top"]
@@ -923,7 +1003,13 @@ def build_mathjax_strokes(
                 idx_extra = 0.0
                 if idx_nodes:
                     idx_sz = cur_size * _LAYOUT["sqrt_idx_scale"]
-                    idx_bb = _measure_bbox(idx_nodes, idx_sz, _depth=_depth + 1)
+                    idx_bb = _measure_bbox(
+                        idx_nodes,
+                        idx_sz,
+                        _depth=_depth + 1,
+                        bbox_memo=bbox_memo,
+                        matrix_memo=matrix_memo,
+                    )
                     idx_extra = max(0.0, idx_bb.width - hook_w * 0.42)
                     idx_x = cx + idx_extra + hook_w * 0.42 - idx_bb.width
                     idx_y = mid_y - idx_sz * 1.02
@@ -949,7 +1035,7 @@ def build_mathjax_strokes(
                 cx = bar_end_x
             elif kind == 'delim':
                 ld, rd, inner = node[1], node[2], node[3]
-                bb = _measure_bbox(inner, cur_size, _depth=_depth + 1)
+                bb = _measure_bbox(inner, cur_size, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
                 pad_x = cur_size * _LAYOUT["delim_pad_x"]
                 pad_y = cur_size * _LAYOUT["delim_pad_y"]
                 lw = _delim_width(ld, cur_size)
@@ -968,7 +1054,14 @@ def build_mathjax_strokes(
                     cx += rw
             elif kind == 'matrix':
                 env_name, rows = node[1], node[2]
-                ml = _matrix_layout(env_name, rows, cur_size, _depth=_depth)
+                ml = _matrix_layout(
+                    env_name,
+                    rows,
+                    cur_size,
+                    _depth=_depth,
+                    bbox_memo=bbox_memo,
+                    matrix_memo=matrix_memo,
+                )
                 y_top = cy + ml["y_top"]
                 y_bot = cy + ml["y_bot"]
                 x0 = cx
@@ -1008,8 +1101,8 @@ def build_mathjax_strokes(
                 num_n, den_n = node[1], node[2]
                 f_sz = cur_size * _LAYOUT["frac_scale"]
                 f_w = max(1.6, cur_width * 0.85)
-                w1 = _measure_nodes(num_n, f_sz, _depth=_depth + 1)
-                w2 = _measure_nodes(den_n, f_sz, _depth=_depth + 1)
+                w1 = _measure_nodes(num_n, f_sz, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
+                w2 = _measure_nodes(den_n, f_sz, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
                 fw = max(w1, w2) + cur_size * _LAYOUT["frac_inner_pad"]
                 emit(num_n, cx + (fw - w1) * 0.5, cy - cur_size * 0.42, f_sz, cur_color, f_w, _depth=_depth + 1)
                 bar_y = cy + cur_size * 0.52
@@ -1024,8 +1117,16 @@ def build_mathjax_strokes(
                 atype, above_n, below_n = node[1], node[2], node[3]
                 l_sz = cur_size * _LAYOUT["xarrow_label_scale"]
                 l_w = max(1.5, cur_width * 0.76)
-                wa = _measure_nodes(above_n, l_sz, _depth=_depth + 1) if above_n else 0.0
-                wb = _measure_nodes(below_n, l_sz, _depth=_depth + 1) if below_n else 0.0
+                wa = (
+                    _measure_nodes(above_n, l_sz, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
+                    if above_n
+                    else 0.0
+                )
+                wb = (
+                    _measure_nodes(below_n, l_sz, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
+                    if below_n
+                    else 0.0
+                )
                 arrow_w = max(
                     cur_size * _LAYOUT["xarrow_min_w"],
                     max(wa, wb) + cur_size * _LAYOUT["xarrow_label_pad"],
@@ -1062,7 +1163,7 @@ def build_mathjax_strokes(
             elif kind == 'vbond':
                 btype, body_n = node[1], node[2]
                 acx = state["last_atom_cx"]
-                bw = _measure_nodes(body_n, cur_size * 0.92, _depth=_depth + 1)
+                bw = _measure_nodes(body_n, cur_size * 0.92, _depth=_depth + 1, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
                 blen = cur_size * 0.78
                 is_up = btype in ('upbond', 'updouble')
                 prev_right = state["vbond_right_up"] if is_up else state["vbond_right_down"]
@@ -1108,6 +1209,45 @@ def build_mathjax_strokes(
     end_x = emit(ast, x, y, size, color, width)
     total_w = max(end_x, state["max_x"]) - x
     return strokes, total_w, anchors
+
+
+def build_mathjax_strokes(
+    expr: str,
+    x: float,
+    y: float,
+    size: float = 32,
+    color: Color = INK,
+    width: float = 2.4,
+    slant: float = -0.08,
+    seed: int = 10,
+    anchors: Optional[Dict[str, Anchor]] = None,
+) -> Tuple[List[StrokeDict], float, Dict[str, Anchor]]:
+    """Parse a MathJax/LaTeX string and build hand-drawn single-stroke paths in left-to-right order.
+
+    Coordinate convention:
+        ``y`` is the **cap-top** (top edge) of the main text line, whereas
+        ``draw_organic_highlighter_progressive`` takes ``y_mid`` (vertical center).
+        Use ``measure_mathjax_bbox(expr, size).y_mid(y)`` to align a highlighter,
+        or use ``NotebookCanvas.math(..., highlight=HL_YELLOW)`` for automatic alignment.
+
+    Returns ``(strokes_list, total_width, anchors_dict)``.
+    Each stroke is ``{"pts": [...], "color": (r, g, b), "width": float}``.
+    Each anchor is an ``Anchor(cx, cy, x0, y0, x1, y1)`` NamedTuple.
+    """
+    ast = _parse_mathjax(expr)
+    return _build_mathjax_strokes_from_ast(
+        ast,
+        x=x,
+        y=y,
+        size=size,
+        color=color,
+        width=width,
+        slant=slant,
+        seed=seed,
+        anchors=anchors,
+        bbox_memo={},
+        matrix_memo={},
+    )
 
 
 def measure_mathjax_bbox(expr: str, size: float = 32) -> BBox:

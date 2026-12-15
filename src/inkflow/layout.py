@@ -11,7 +11,12 @@ import numpy as np
 
 from .geometry import curved_arrow_strokes, hand_box_strokes, hand_underline_strokes
 from .glyphs import build_handwriting_strokes, measure_line_width
-from .mathjax import Anchor, BBox, build_mathjax_strokes, measure_mathjax_bbox, measure_mathjax_width
+from .mathjax import (
+    Anchor,
+    BBox,
+    _build_mathjax_strokes_from_ast,
+    _parse_and_fit_mathjax,
+)
 from .native_backend import create_notebook_paper_native, native_available
 from .palette import CRIMSON, HL_YELLOW, INK
 from .scene import IncrementalWhiteboardScene, schedule_by_speed
@@ -193,11 +198,7 @@ class _FlowRegion:
     ) -> LayoutBox:
         """Place a section title with automatic width downscaling and optional underline/highlight."""
         sd = self._next_seed(seed)
-        raw_w = measure_mathjax_width(text, size=size)
-        eff_size = size
-        if raw_w > self.max_w and raw_w > 1e-6:
-            eff_size = size * (self.max_w / raw_w)
-        bb = measure_mathjax_bbox(text, size=eff_size)
+        ast, eff_size, bb, bbox_memo, matrix_memo = _parse_and_fit_mathjax(text, size, self.max_w)
         x = self._aligned_x(bb.width, align)
         y_place = self.cursor_y - bb.top
         sw = width if width is not None else max(2.0, eff_size * 0.068)
@@ -208,8 +209,16 @@ class _FlowRegion:
             pad_y = max(8.0, eff_size * 0.22)
             self._emit_item("hl", (x - pad_x, bb.y_mid(y_place), bb.width + 2.0 * pad_x, bb.height + pad_y, hl_col, sd))
 
-        strokes, w_real, anchors = build_mathjax_strokes(
-            text, x=x, y=y_place, size=eff_size, color=color, width=sw, seed=sd
+        strokes, w_real, anchors = _build_mathjax_strokes_from_ast(
+            ast,
+            x=x,
+            y=y_place,
+            size=eff_size,
+            color=color,
+            width=sw,
+            seed=sd,
+            bbox_memo=bbox_memo,
+            matrix_memo=matrix_memo,
         )
         self._emit_item("strokes", strokes)
 
@@ -240,12 +249,7 @@ class _FlowRegion:
         """Place a handwritten LaTeX/MathJax expression with auto-scaling and auto-centered highlight."""
         sd = self._next_seed(seed)
         full_expr = rf"\boxed{{{expr}}}" if boxed else expr
-        raw_w = measure_mathjax_width(full_expr, size=size)
-        eff_size = size
-        if raw_w > self.max_w and raw_w > 1e-6:
-            eff_size = size * (self.max_w / raw_w)
-
-        bb = measure_mathjax_bbox(full_expr, size=eff_size)
+        ast, eff_size, bb, bbox_memo, matrix_memo = _parse_and_fit_mathjax(full_expr, size, self.max_w)
         x = self._aligned_x(bb.width, align)
         y_place = self.cursor_y - bb.top
         sw = width if width is not None else max(1.6, eff_size * 0.072)
@@ -259,8 +263,16 @@ class _FlowRegion:
                 (x - pad_x, bb.y_mid(y_place), bb.width + 2.0 * pad_x, bb.height + pad_y, hl_col, sd),
             )
 
-        strokes, w_real, anchors = build_mathjax_strokes(
-            full_expr, x=x, y=y_place, size=eff_size, color=color, width=sw, seed=sd
+        strokes, w_real, anchors = _build_mathjax_strokes_from_ast(
+            ast,
+            x=x,
+            y=y_place,
+            size=eff_size,
+            color=color,
+            width=sw,
+            seed=sd,
+            bbox_memo=bbox_memo,
+            matrix_memo=matrix_memo,
         )
         self._emit_item("strokes", strokes)
 
@@ -366,15 +378,17 @@ class _FlowRegion:
             nx, ny = -dy / dist, dx / dist
             lx_mid = mx + nx * dist * eff_bend * 0.65
             ly_mid = my + ny * dist * eff_bend * 0.65
-            bb = measure_mathjax_bbox(label, size=label_size)
-            lst, _, _ = build_mathjax_strokes(
-                label,
+            ast, _, bb, bbox_memo, matrix_memo = _parse_and_fit_mathjax(label, label_size)
+            lst, _, _ = _build_mathjax_strokes_from_ast(
+                ast,
                 x=lx_mid - bb.width * 0.5,
                 y=ly_mid - bb.height * 0.5,
                 size=label_size,
                 color=color,
                 width=max(1.5, width * 0.8),
                 seed=sd + 7,
+                bbox_memo=bbox_memo,
+                matrix_memo=matrix_memo,
             )
             self._emit_item("strokes", lst)
 
