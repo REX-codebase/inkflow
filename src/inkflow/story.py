@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import cv2
 import numpy as np
 
+from ._ffmpeg import build_ffmpeg_command, validate_local_output_path
 from .doodles import build_doodle_strokes, build_stamp_strokes, build_sticky_note_items
 from .geometry import add_hand_wobble, curved_arrow_strokes, hand_box_strokes, hand_line_stroke, hand_underline_strokes
 from .glyphs import build_handwriting_strokes, measure_line_width
@@ -610,7 +611,7 @@ class StoryCanvas:
         return out
 
     def render_mp4(self, out_path: Union[str, Path], fps: int = 30, hold_end_s: float = 0.9, crf: int = 18, speed: float = 1.0) -> Path:
-        out = Path(out_path)
+        out = validate_local_output_path(out_path, label="output path")
         out.parent.mkdir(parents=True, exist_ok=True)
         tl = self._compile_timeline()
         total_video_s = tl["total_dur"] / speed + hold_end_s
@@ -620,16 +621,27 @@ class StoryCanvas:
             if tl["voice_track"].events:
                 audio_wav = tl["voice_track"].render_wav(Path(tmp) / "story_voice.wav", total_duration_s=total_video_s + 0.5)
 
-            cmd = [
-                "ffmpeg", "-y",
-                "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgra",
-                "-s", f"{self.width}x{self.height}", "-r", str(fps), "-i", "-",
+            inputs: List[Tuple[Sequence[str], Optional[Union[str, Path]]]] = [
+                (
+                    [
+                        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgra",
+                        "-s", f"{self.width}x{self.height}", "-r", str(fps),
+                    ],
+                    None,
+                )
             ]
             if audio_wav is not None:
-                cmd.extend(["-i", str(audio_wav), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-c:a", "aac", "-b:a", "192k", "-shortest"])
+                inputs.append(([], audio_wav))
+                output_args = ["-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-c:a", "aac", "-b:a", "192k", "-shortest"]
             else:
-                cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)])
-            cmd.append(str(out))
+                output_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)]
+
+            cmd, out = build_ffmpeg_command(
+                inputs=inputs,
+                output_args=output_args,
+                output_path=out,
+                allow_pipe=True,
+            )
 
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             assert proc.stdin is not None

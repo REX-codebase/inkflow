@@ -10,6 +10,7 @@ from typing import Callable, Iterator, List, Optional, Sequence, Tuple, Union
 import cv2
 import numpy as np
 
+from ._ffmpeg import build_ffmpeg_command, validate_local_input_path, validate_local_output_path
 from .layout import NotebookCanvas, _smoothstep
 from .scene import IncrementalWhiteboardScene
 
@@ -255,27 +256,33 @@ class Storyboard:
     ) -> Path:
         """Stream all scenes and transitions zero-copy into a single ffmpeg H.264 MP4."""
         eff_fps = int(fps or self.fps)
+        out = validate_local_output_path(out_path, label="output path")
+        validated_audio = (
+            validate_local_input_path(audio_path, label="audio_path")
+            if audio_path is not None
+            else None
+        )
         W, H, compiled = self._compile_entries()
-        out = Path(out_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
 
         per_scene_audio = [ap for _, _, _, _, ap, _ in compiled]
-        has_per_scene_audio = any(ap is not None for ap in per_scene_audio) and audio_path is None
+        has_per_scene_audio = any(ap is not None for ap in per_scene_audio) and validated_audio is None
 
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-f", "rawvideo",
-            "-vcodec", "rawvideo",
-            "-pix_fmt", "bgra",
-            "-s", f"{W}x{H}",
-            "-r", str(eff_fps),
-            "-i", "-",
+        inputs: List[Tuple[Sequence[str], Optional[Union[str, Path]]]] = [
+            (
+                [
+                    "-f", "rawvideo",
+                    "-vcodec", "rawvideo",
+                    "-pix_fmt", "bgra",
+                    "-s", f"{W}x{H}",
+                    "-r", str(eff_fps),
+                ],
+                None,
+            )
         ]
 
-        if audio_path is not None:
-            cmd.extend(["-i", str(audio_path)])
-            cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-c:a", "aac", "-shortest"])
+        if validated_audio is not None:
+            inputs.append(([], validated_audio))
+            output_args = ["-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-c:a", "aac", "-shortest"]
         elif has_per_scene_audio:
             # Build concatenated audio filter_complex aligned to each scene's duration + transition
             filter_parts: List[str] = []
@@ -287,7 +294,7 @@ class Storyboard:
                     seg_dur += trans.duration_s
                 lbl = f"a{s_idx}"
                 if ap is not None:
-                    cmd.extend(["-i", str(ap)])
+                    inputs.append(([], ap))
                     filter_parts.append(
                         f"[{input_idx}:a]apad=whole_dur={seg_dur:.4f},atrim=0:{seg_dur:.4f},asetpts=PTS-STARTPTS[{lbl}]"
                     )
@@ -298,7 +305,7 @@ class Storyboard:
                     )
                 concat_labels.append(f"[{lbl}]")
             filter_parts.append(f"{''.join(concat_labels)}concat=n={len(compiled)}:v=0:a=1[aout]")
-            cmd.extend([
+            output_args = [
                 "-filter_complex", ";".join(filter_parts),
                 "-map", "0:v:0",
                 "-map", "[aout]",
@@ -307,11 +314,17 @@ class Storyboard:
                 "-crf", str(crf),
                 "-c:a", "aac",
                 "-shortest",
-            ])
+            ]
         else:
-            cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)])
+            output_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)]
 
-        cmd.append(str(out))
+        cmd, out = build_ffmpeg_command(
+            inputs=inputs,
+            output_args=output_args,
+            output_path=out,
+            allow_pipe=True,
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
 
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         assert proc.stdin is not None
