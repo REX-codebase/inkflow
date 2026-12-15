@@ -992,6 +992,268 @@ class TestInkFlowEngine(unittest.TestCase):
             self.assertIn("nesting depth", stderr_buf.getvalue().lower())
             self.assertFalse(os.path.exists(out_path))
 
+    def test_9x16_split_band_compositor_pixel_parity_and_custom_masks(self) -> None:
+        from inkflow import RoastCanvas
+        from inkflow.webpage import _apply_zoom_and_shake
+
+        sample_html = """
+        <html><body>
+          <h1>AI safety cannot wait for enterprise synergy</h1>
+          <p>Our autonomous agents speak neuralese in secret while scaling exponentially.</p>
+          <p>We raised 400M seed capital to disrupt legacy workflows with zero hallucinations.</p>
+          <p>Enterprise buyers demand turnkey governance and frictionless deployment pipelines.</p>
+        </body></html>
+        """
+
+        def reference_composite(canvas, doc_frame, active_pad):
+            ref = np.zeros((canvas.height, canvas.width, 4), dtype=np.uint8)
+            ref[: canvas.view_doc_h, :, :] = doc_frame
+            pad_top = canvas.height - canvas.pad_h
+            roi = ref[pad_top : canvas.height, :, :]
+            mask_bool = canvas._pad_mask > 127
+            roi[mask_bool] = active_pad[mask_bool]
+            return ref
+
+        # 1. Verify iter_frames and render_png parity across multiple seeds, beats, zoom & shake
+        for seed in (42, 7, 123):
+            roast = RoastCanvas.from_html(
+                sample_html,
+                url_label="https://startup.ai",
+                aspect="9:16",
+                use_browser=False,
+                sfx="auto",
+                seed=seed,
+                backend="native",
+            )
+            roast.highlight("enterprise synergy", note="Buzzword bingo")
+            roast.rage_scribble("neuralese", replacement="just matrix floats", zoom=1.25, pause_s=0.1)
+            roast.doodle("bs_meter", level=0.97, label="PR SPIN")
+            roast.stamp("COOKED", shake=True)
+            roast.underline("turnkey governance", double=True, note="PDF compliance")
+
+            # Precomputed solid_row must be derived from _pad_mask (not hardcoded)
+            self.assertGreater(roast._pad_solid_row, 0)
+            self.assertLess(roast._pad_solid_row, roast.pad_h)
+
+            tl = roast._compile_timeline()
+            total_dur = tl["total_dur"]
+            fps, speed = 6, 3.0
+            eff_dur = total_dur / speed
+            n_draw = max(2, int(round(fps * eff_dur)))
+
+            # Build independent reference scenes
+            ref_doc = IncrementalWhiteboardScene(
+                roast.stage_buf,
+                tl["sched_doc"],
+                W=roast.stage_buf.shape[1],
+                H=roast.total_h,
+                viewport_h=roast.view_doc_h if roast.total_h > roast.view_doc_h else None,
+                backend=roast.backend,
+            )
+            ref_pads = [
+                (
+                    st_t,
+                    IncrementalWhiteboardScene(
+                        roast._pad_bg,
+                        [(k, p, t0 / total_dur, t1 / total_dur) for k, p, t0, t1 in grp],
+                        W=roast.width,
+                        H=roast.pad_h,
+                        backend=roast.backend,
+                    ),
+                )
+                for st_t, grp in tl["abs_pad_groups"]
+            ]
+
+            for i, got_frame in enumerate(roast.iter_frames(fps=fps, hold_end_s=0.0, speed=speed)):
+                norm_t = i / (n_draw - 1)
+                t_sec = norm_t * total_dur
+                oy = tl["cam_y_at"](t_sec)
+                doc_frame, _ = ref_doc.render_frame(norm_t, offset_y=oy)
+                active_pad = roast._pad_bg
+                for st_t, sc_p in ref_pads:
+                    if t_sec >= st_t:
+                        active_pad, _ = sc_p.render_frame(norm_t)
+                ref_frame = reference_composite(roast, doc_frame, active_pad)
+                z, fx, fy = tl["zoom_at"](t_sec)
+                sdx, sdy = tl["shake_at"](t_sec)
+                ref_frame = _apply_zoom_and_shake(ref_frame, z, fx, fy, sdx, sdy)
+                self.assertTrue(
+                    np.array_equal(got_frame, ref_frame),
+                    msg=f"iter_frames pixel mismatch for seed={seed} frame={i}/{n_draw}",
+                )
+
+            # Verify render_png parity at multiple norm_t values
+            with tempfile.TemporaryDirectory() as tmp:
+                for norm_t in (0.0, 0.35, 0.72, 1.0):
+                    png_path = roast.render_png(os.path.join(tmp, f"s{seed}_{norm_t:.2f}.png"), norm_t=norm_t)
+                    got_bgr = cv2.imread(str(png_path), cv2.IMREAD_COLOR)
+                    self.assertIsNotNone(got_bgr)
+
+                    t_sec = norm_t * total_dur
+                    oy = tl["cam_y_at"](t_sec)
+                    doc_sc = IncrementalWhiteboardScene(
+                        roast.stage_buf,
+                        tl["sched_doc"],
+                        W=roast.stage_buf.shape[1],
+                        H=roast.total_h,
+                        viewport_h=roast.view_doc_h if roast.total_h > roast.view_doc_h else None,
+                        backend=roast.backend,
+                    )
+                    doc_frame, _ = doc_sc.render_frame(norm_t, offset_y=oy)
+                    active_pad = roast._pad_bg
+                    if tl["abs_pad_groups"]:
+                        chosen = tl["abs_pad_groups"][0][1]
+                        for st_t, grp in tl["abs_pad_groups"]:
+                            if t_sec >= st_t:
+                                chosen = grp
+                        pad_sc = IncrementalWhiteboardScene(
+                            roast._pad_bg,
+                            [(k, p, t0 / total_dur, t1 / total_dur) for k, p, t0, t1 in chosen],
+                            W=roast.width,
+                            H=roast.pad_h,
+                            backend=roast.backend,
+                        )
+                        active_pad, _ = pad_sc.render_frame(norm_t)
+                    ref_frame = reference_composite(roast, doc_frame, active_pad)
+                    z, fx, fy = tl["zoom_at"](t_sec)
+                    ref_frame = _apply_zoom_and_shake(ref_frame, z, fx, fy, 0.0, 0.0)
+                    self.assertTrue(
+                        np.array_equal(got_bgr, ref_frame[:, :, :3]),
+                        msg=f"render_png pixel mismatch for seed={seed} norm_t={norm_t}",
+                    )
+
+        # 2. Custom / arbitrary _pad_mask shapes: no solid rows, all solid rows, and mid-mask hole
+        canvas = RoastCanvas.from_html(sample_html, aspect="9:16", use_browser=False, seed=42)
+        rng = np.random.default_rng(1234)
+        fake_doc = rng.integers(0, 256, size=(canvas.view_doc_h, canvas.width, 4), dtype=np.uint8)
+        fake_pad = rng.integers(0, 256, size=(canvas.pad_h, canvas.width, 4), dtype=np.uint8)
+
+        no_solid_mask = np.zeros((canvas.pad_h, canvas.width), dtype=np.uint8)
+        no_solid_mask[:, : canvas.width // 2] = 255  # Every row has at least one 0 -> solid_row == pad_h
+
+        all_solid_mask = np.full((canvas.pad_h, canvas.width), 255, dtype=np.uint8)  # solid_row == 0
+
+        hole_mask = np.full((canvas.pad_h, canvas.width), 255, dtype=np.uint8)
+        hole_mask[:12, ::2] = 0
+        hole_mask[400, 500] = 0  # Hole deep in the pad -> solid_row == 401
+
+        for label, custom_mask, expected_solid_row in (
+            ("no_solid", no_solid_mask, canvas.pad_h),
+            ("all_solid", all_solid_mask, 0),
+            ("hole", hole_mask, 401),
+        ):
+            canvas._pad_mask = custom_mask
+            out_buf = np.zeros((canvas.height, canvas.width, 4), dtype=np.uint8)
+            got = canvas._composite_9x16(out_buf, fake_doc, fake_pad)
+            self.assertEqual(canvas._pad_solid_row, expected_solid_row, msg=f"Wrong solid_row for {label}")
+            ref = reference_composite(canvas, fake_doc, fake_pad)
+            self.assertTrue(np.array_equal(got, ref), msg=f"Custom mask parity mismatch for {label}")
+
+    def test_9x16_iter_frames_single_pad_render_per_frame(self) -> None:
+        from unittest import mock
+        from inkflow import RoastCanvas
+
+        sample_html = """
+        <html><body>
+          <h1>AI safety cannot wait for enterprise synergy</h1>
+          <p>Our autonomous agents speak neuralese in secret while scaling exponentially.</p>
+          <p>We raised 400M seed capital to disrupt legacy workflows with zero hallucinations.</p>
+          <p>The benchmark numbers prove our proprietary model outperforms every baseline.</p>
+        </body></html>
+        """
+        roast = RoastCanvas.from_html(sample_html, aspect="9:16", use_browser=False, seed=42)
+        roast.highlight("enterprise synergy", note="Beat 1")
+        roast.doodle("bs_meter", level=0.95, label="PR")
+        roast.stamp("COOKED", shake=True)
+        roast.circle("400M seed capital", note="Beat 4")
+        roast.doodle("dumpster_fire", label="PROD")
+        roast.stamp("CAP", shake=True)
+        roast.strike("zero hallucinations", replacement="plenty", note="Beat 7")
+        roast.doodle("skull", label="RIP")
+        roast.stamp("NOPE", shake=True)
+
+        tl = roast._compile_timeline()
+        self.assertGreaterEqual(len(tl["abs_pad_groups"]), 3, "Test requires multiple pad groups")
+
+        fps, speed = 8, 2.0
+        n_draw = max(2, int(round(fps * (tl["total_dur"] / speed))))
+
+        orig_render = IncrementalWhiteboardScene.render_frame
+        total_pad_calls = 0
+        frame_pad_calls = 0
+
+        def counting_render(scene_self, *args, **kwargs):
+            nonlocal total_pad_calls, frame_pad_calls
+            if scene_self.H == roast.pad_h and scene_self.W == roast.width:
+                total_pad_calls += 1
+                frame_pad_calls += 1
+            return orig_render(scene_self, *args, **kwargs)
+
+        with mock.patch.object(IncrementalWhiteboardScene, "render_frame", counting_render):
+            yielded = 0
+            for _ in roast.iter_frames(fps=fps, hold_end_s=0.0, speed=speed):
+                self.assertLessEqual(
+                    frame_pad_calls,
+                    1,
+                    f"Frame {yielded} invoked pad render_frame {frame_pad_calls} times (prior pad re-rendered)",
+                )
+                frame_pad_calls = 0
+                yielded += 1
+
+        self.assertEqual(yielded, n_draw)
+        self.assertGreater(total_pad_calls, 0)
+        self.assertLessEqual(total_pad_calls, n_draw)
+
+    def test_9x16_buffer_reuse_hold_frames_mp4_and_gif(self) -> None:
+        import shutil
+        from PIL import Image
+        from inkflow import RoastCanvas
+
+        sample_html = """
+        <html><body>
+          <h1>AI safety cannot wait</h1>
+          <p>Agents speak neuralese in secret while scaling exponentially.</p>
+        </body></html>
+        """
+        roast = RoastCanvas.from_html(sample_html, aspect="9:16", use_browser=False, sfx="auto", seed=42)
+        roast.rage_scribble("neuralese", replacement="matrix floats", zoom=1.2, pause_s=0.1)
+        roast.stamp("COOKED", shake=True)
+
+        tl = roast._compile_timeline()
+        fps, hold_end_s, speed = 8, 0.5, 3.0
+        n_draw = max(2, int(round(fps * (tl["total_dur"] / speed))))
+        n_hold = max(0, int(round(fps * hold_end_s)))
+        self.assertGreater(n_hold, 0)
+
+        draw_copies = []
+        hold_frames = []
+        for idx, frame in enumerate(roast.iter_frames(fps=fps, hold_end_s=hold_end_s, speed=speed)):
+            self.assertEqual(frame.shape, (1920, 1080, 4))
+            self.assertEqual(frame.dtype, np.uint8)
+            if idx < n_draw:
+                if idx in (0, n_draw - 1):
+                    draw_copies.append(frame.copy())
+            else:
+                hold_frames.append(frame)
+
+        self.assertEqual(len(hold_frames), n_hold)
+        # First and last draw frames must differ (animation actually progressed)
+        self.assertFalse(np.array_equal(draw_copies[0], draw_copies[-1]))
+        # Every hold frame must exactly equal the final draw frame
+        for hf in hold_frames:
+            self.assertTrue(np.array_equal(hf, draw_copies[-1]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gif_path = roast.render_gif(os.path.join(tmp, "roast_9x16.gif"), fps=6, hold_end_s=0.35, speed=4.0)
+            self.assertTrue(gif_path.exists() and gif_path.stat().st_size > 2000)
+            with Image.open(gif_path) as im:
+                self.assertEqual(im.size, (1080, 1920))
+                self.assertGreater(getattr(im, "n_frames", 1), 2)
+
+            if shutil.which("ffmpeg"):
+                mp4_path = roast.render_mp4(os.path.join(tmp, "roast_9x16.mp4"), fps=8, hold_end_s=0.35, speed=4.0)
+                self.assertTrue(mp4_path.exists() and mp4_path.stat().st_size > 5000)
+
     def test_native_sub_primitive_baking_and_sparse_tile_pixel_identity(self):
         import math
         from inkflow import (
