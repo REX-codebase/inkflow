@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Tuple, Union
+
+import numpy as np
 
 from .palette import INK
-from .geometry import _circle_pts, _hash_noise, add_hand_wobble, catmull_rom_chain
+from .geometry import (
+    _apply_hand_wobble_batch,
+    _catmull_rom_chain_np,
+    _circle_pts,
+    _hash_noise,
+    _wobble_edge_taper,
+)
 
 Point = Tuple[float, float]
 Color = Tuple[float, float, float]
@@ -259,6 +267,43 @@ def measure_line_width(line: str, size: float = 28) -> float:
     return cx
 
 
+class _PrecomputedGlyph(NamedTuple):
+    adv: float
+    data: np.ndarray  # columns: ux, uy, idx, edge, si
+    spans: Tuple[Tuple[int, int], ...]
+    n_pts: int
+
+
+def _precompute_glyphs() -> Dict[str, _PrecomputedGlyph]:
+    empty = np.empty((0, 5), dtype=np.float64)
+    table: Dict[str, _PrecomputedGlyph] = {}
+    for ch, (adv, g_strokes) in GLYPHS.items():
+        if not g_strokes:
+            table[ch] = _PrecomputedGlyph(adv, empty, (), 0)
+            continue
+        parts: List[np.ndarray] = []
+        spans: List[Tuple[int, int]] = []
+        offset = 0
+        for si, st in enumerate(g_strokes):
+            sm = _catmull_rom_chain_np(st, 4) if len(st) >= 3 else np.asarray(st, dtype=np.float64)
+            n = len(sm)
+            block = np.empty((n, 5), dtype=np.float64)
+            block[:, 0] = sm[:, 0]
+            block[:, 1] = sm[:, 1]
+            block[:, 2] = np.arange(n, dtype=np.float64)
+            block[:, 3] = _wobble_edge_taper(n)
+            block[:, 4] = float(si)
+            parts.append(block)
+            spans.append((offset, offset + n))
+            offset += n
+        table[ch] = _PrecomputedGlyph(adv, np.concatenate(parts, axis=0), tuple(spans), offset)
+    return table
+
+
+_SMOOTHED_GLYPHS: Dict[str, _PrecomputedGlyph] = _precompute_glyphs()
+_SPACE_GLYPH: _PrecomputedGlyph = _SMOOTHED_GLYPHS[' ']
+
+
 def _emit_char_strokes(
     ch: str,
     x: float,
@@ -270,14 +315,26 @@ def _emit_char_strokes(
     seed: int,
     ci: int,
 ) -> Tuple[List[StrokeDict], float]:
-    adv, g_strokes = GLYPHS.get(ch, GLYPHS.get(ch.upper(), GLYPHS[' ']))
+    entry = _SMOOTHED_GLYPHS.get(ch)
+    if entry is None:
+        entry = _SMOOTHED_GLYPHS.get(ch.upper(), _SPACE_GLYPH)
+    advance = entry.adv * size * 1.02
+    if entry.n_pts == 0:
+        return [], advance
     dy_b = _hash_noise(ci * 3.1 + x * 0.07, seed) * size * 0.018
-    out: List[StrokeDict] = []
-    for si, st in enumerate(g_strokes):
-        raw = [(x + (px + (0.5 - py) * slant) * size, y + py * size + dy_b) for px, py in st]
-        sm = catmull_rom_chain(raw, 4) if len(raw) >= 3 else raw
-        out.append({"pts": add_hand_wobble(sm, 0.24, seed + ci * 7 + si), "color": color, "width": width})
-    return out, adv * size * 1.02
+    data = entry.data
+    ux = data[:, 0]
+    uy = data[:, 1]
+    wx = x + (ux + (0.5 - uy) * slant) * size
+    wy = y + uy * size + dy_b
+    seeds = (seed + ci * 7) + data[:, 4]
+    wx, wy = _apply_hand_wobble_batch(wx, wy, data[:, 2], data[:, 3], seeds, 0.24)
+    pts = list(zip(wx.tolist(), wy.tolist()))
+    out: List[StrokeDict] = [
+        {"pts": pts[start:end], "color": color, "width": width}
+        for start, end in entry.spans
+    ]
+    return out, advance
 
 
 def build_handwriting_strokes(
@@ -302,25 +359,69 @@ def build_handwriting_strokes(
     ``IncrementalWhiteboardScene`` and ``draw_brush_strokes_progressive``.
     Pass ``as_dicts=False`` for raw point lists.
     """
-    all_strokes: List[Union[StrokeDict, List[Point]]] = []
     rad = math.radians(angle_deg)
     ca, sa = math.cos(rad), math.sin(rad)
+    m_xx = size * ca
+    m_xy = (-slant * ca - sa) * size
+    m_yx = size * sa
+    m_yy = (-slant * sa + ca) * size
+    half_slant_size = 0.5 * slant * size
+    adv_scale = size * 1.02
+    line_step = size * line_height
+    dy_scale = size * 0.022
+
+    data_chunks: List[np.ndarray] = []
+    char_counts: List[int] = []
+    tx_list: List[float] = []
+    ty_list: List[float] = []
+    base_seed_list: List[float] = []
+    spans: List[Tuple[int, int]] = []
+    offset = 0
+
+    glyph_get = _SMOOTHED_GLYPHS.get
+    space_glyph = _SPACE_GLYPH
+
     for li, line in enumerate(text.split('\n')):
-        cx, cy = 0.0, li * size * line_height
+        cx = 0.0
+        cy = li * line_step
+        li_off = li * 11
         for ci, ch in enumerate(line):
-            adv, g_strokes = GLYPHS.get(ch, GLYPHS.get(ch.upper(), GLYPHS[' ']))
-            dy_b = _hash_noise(ci * 3.1 + li * 11, seed) * size * 0.022
-            for si, st in enumerate(g_strokes):
-                raw = []
-                for px, py in st:
-                    lx = cx + (px + (0.5 - py) * slant) * size
-                    ly = cy + py * size + dy_b
-                    raw.append((x + lx * ca - ly * sa, y + lx * sa + ly * ca))
-                sm = catmull_rom_chain(raw, 4) if len(raw) >= 3 else raw
-                wobbled = add_hand_wobble(sm, 0.26, seed + ci * 7 + si)
-                if as_dicts:
-                    all_strokes.append({"pts": wobbled, "color": color, "width": width})
-                else:
-                    all_strokes.append(wobbled)
-            cx += adv * size * 1.02
-    return all_strokes
+            entry = glyph_get(ch)
+            if entry is None:
+                entry = glyph_get(ch.upper(), space_glyph)
+            n_pts = entry.n_pts
+            if n_pts:
+                dy_b = _hash_noise(ci * 3.1 + li_off, seed) * dy_scale
+                lx0 = cx + half_slant_size
+                ly0 = cy + dy_b
+                data_chunks.append(entry.data)
+                char_counts.append(n_pts)
+                tx_list.append(x + lx0 * ca - ly0 * sa)
+                ty_list.append(y + lx0 * sa + ly0 * ca)
+                base_seed_list.append(float(seed + ci * 7))
+                for s_start, s_end in entry.spans:
+                    spans.append((offset + s_start, offset + s_end))
+                offset += n_pts
+            cx += entry.adv * adv_scale
+
+    if not spans:
+        return []
+
+    counts = np.asarray(char_counts, dtype=np.intp)
+    all_data = np.concatenate(data_chunks, axis=0)
+    all_ux = all_data[:, 0]
+    all_uy = all_data[:, 1]
+    all_idx = all_data[:, 2]
+    all_edge = all_data[:, 3]
+    all_seeds = np.repeat(np.asarray(base_seed_list, dtype=np.float64), counts) + all_data[:, 4]
+    all_tx = np.repeat(np.asarray(tx_list, dtype=np.float64), counts)
+    all_ty = np.repeat(np.asarray(ty_list, dtype=np.float64), counts)
+
+    wx = m_xx * all_ux + m_xy * all_uy + all_tx
+    wy = m_yx * all_ux + m_yy * all_uy + all_ty
+    wx, wy = _apply_hand_wobble_batch(wx, wy, all_idx, all_edge, all_seeds, 0.26)
+    all_pts = list(zip(wx.tolist(), wy.tolist()))
+
+    if as_dicts:
+        return [{"pts": all_pts[s:e], "color": color, "width": width} for s, e in spans]
+    return [all_pts[s:e] for s, e in spans]
