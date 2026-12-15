@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import subprocess
@@ -25,6 +26,11 @@ from .doodles import (
 from .geometry import curved_arrow_strokes, hand_box_strokes, hand_line_stroke, hand_underline_strokes
 from .glyphs import build_handwriting_strokes, measure_line_width
 from .ingest import (
+    MAX_IMAGE_PIXELS,
+    MAX_PDF_PAGES,
+    MAX_PDF_RENDER_SCALE,
+    MAX_PDF_TOTAL_HEIGHT,
+    MAX_STAGE_HEIGHT,
     Rect,
     TextSpanIndex,
     build_torn_paper_pad_9x16,
@@ -108,15 +114,19 @@ class WebpageCanvas:
         sfx: Union[str, bool] = False,
         seed: int = 42,
         backend: str = "auto",
+        max_stage_height: int = MAX_STAGE_HEIGHT,
     ) -> None:
         if aspect not in ("16:9", "9:16"):
             raise ValueError(f"aspect must be '16:9' or '9:16', got {aspect!r}")
+        if max_stage_height <= 0:
+            raise ValueError(f"max_stage_height must be positive, got {max_stage_height}")
         self.aspect = aspect
         self.url_label = url_label
         self.ruled_margin = ruled_margin
         self.sfx_enabled = bool(sfx) and (sfx != "off")
         self.seed = int(seed)
         self.backend = backend
+        self.max_stage_height = int(max_stage_height)
         self._seed_ctr = seed * 100 + 7
 
         if aspect == "16:9":
@@ -133,6 +143,7 @@ class WebpageCanvas:
                 chrome_h=56,
                 ruled_margin=ruled_margin,
                 seed=seed,
+                max_stage_height=self.max_stage_height,
             )
             self.spans = span_index.offset(0.0, float(self.chrome_h))
             self.margin_x0 = float(self.stage_w + 38)
@@ -147,8 +158,14 @@ class WebpageCanvas:
             self.view_doc_h = 1210
             self.pad_h = 730
             dh, dw = doc_bgra.shape[:2]
+            if dw <= 0 or dh <= 0:
+                raise ValueError(f"Document image must have positive dimensions, got {dw}x{dh}")
             if dw != self.stage_w:
                 new_h = max(1, int(round(dh * (self.stage_w / float(dw)))))
+                if new_h > self.max_stage_height:
+                    raise ValueError(
+                        f"Scaled document height ({new_h}px) exceeds max_stage_height ({self.max_stage_height}px)"
+                    )
                 doc_bgra = cv2.resize(doc_bgra, (self.stage_w, new_h), interpolation=cv2.INTER_AREA)
                 scale_y = new_h / float(dh)
                 scale_x = self.stage_w / float(dw)
@@ -157,6 +174,10 @@ class WebpageCanvas:
                     for s in span_index.spans
                 ])
                 dh = new_h
+            if dh > self.max_stage_height:
+                raise ValueError(
+                    f"Document height ({dh}px) exceeds max_stage_height ({self.max_stage_height}px)"
+                )
             self.chrome_h = 56
             total_h = max(self.view_doc_h, dh + self.chrome_h)
             buf = np.full((total_h, self.stage_w, 4), 255, dtype=np.uint8)
@@ -211,10 +232,21 @@ class WebpageCanvas:
         pdf_path: Union[str, Path],
         pages: Optional[Sequence[int]] = None,
         aspect: str = "16:9",
+        max_pages: int = MAX_PDF_PAGES,
+        max_total_height: int = MAX_PDF_TOTAL_HEIGHT,
+        max_render_scale: float = MAX_PDF_RENDER_SCALE,
         **kwargs: Any,
     ) -> "WebpageCanvas":
         sw = 1260 if aspect == "16:9" else 1080
-        bgra, spans = ingest_pdf(pdf_path, stage_w=sw, pages=pages)
+        bgra, spans = ingest_pdf(
+            pdf_path,
+            stage_w=sw,
+            pages=pages,
+            max_pages=max_pages,
+            max_total_height=max_total_height,
+            max_render_scale=max_render_scale,
+        )
+        kwargs.setdefault("max_stage_height", max(MAX_STAGE_HEIGHT, max_total_height))
         return cls(bgra, spans, url_label=Path(pdf_path).name, aspect=aspect, **kwargs)
 
     @classmethod
@@ -223,10 +255,19 @@ class WebpageCanvas:
         img_path: Union[str, Path],
         ocr: bool = True,
         aspect: str = "16:9",
+        max_height: int = MAX_STAGE_HEIGHT,
+        max_pixels: int = MAX_IMAGE_PIXELS,
         **kwargs: Any,
     ) -> "WebpageCanvas":
         sw = 1260 if aspect == "16:9" else 1080
-        bgra, spans = ingest_image(img_path, stage_w=sw, ocr=ocr)
+        bgra, spans = ingest_image(
+            img_path,
+            stage_w=sw,
+            ocr=ocr,
+            max_height=max_height,
+            max_pixels=max_pixels,
+        )
+        kwargs.setdefault("max_stage_height", max(MAX_STAGE_HEIGHT, max_height))
         return cls(bgra, spans, url_label=Path(img_path).name, aspect=aspect, **kwargs)
 
     def _next_seed(self) -> int:
@@ -245,12 +286,49 @@ class WebpageCanvas:
                 max(r[3] for r in rects),
             )
             return rects
-        r = tuple(float(v) for v in phrase_or_rect)
-        if len(r) != 4 or any(not math.isfinite(v) or abs(v) > 1e6 for v in r):
+        if isinstance(phrase_or_rect, (bytes, bytearray, dict)):
             raise ValueError(
-                f"Target rect must contain 4 finite coordinates within [-1e6, 1e6], got {phrase_or_rect!r}"
+                f"Target rectangle must be a 4-element numeric sequence (x0, y0, x1, y1), got {type(phrase_or_rect).__name__}"
             )
-        self._last_target = (r[0], r[1], r[2], r[3])
+        try:
+            raw_vals = list(itertools.islice(iter(phrase_or_rect), 5))
+        except TypeError as exc:
+            raise ValueError(
+                f"Target rectangle must be a 4-element numeric sequence (x0, y0, x1, y1), got {type(phrase_or_rect).__name__}"
+            ) from exc
+        if len(raw_vals) != 4:
+            raise ValueError(
+                f"Target rectangle must contain exactly 4 numeric values (x0, y0, x1, y1), got {len(raw_vals)}"
+            )
+        coords: List[float] = []
+        for v in raw_vals:
+            if isinstance(v, bool):
+                raise ValueError(f"Target rectangle coordinates must be finite numbers, got bool {v!r}")
+            try:
+                fv = float(v)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Target rectangle coordinates must be finite numbers, got {v!r}") from exc
+            if not math.isfinite(fv):
+                raise ValueError(f"Target rectangle coordinates must be finite numbers, got {fv!r}")
+            coords.append(fv)
+
+        x0, y0, x1, y1 = coords
+        max_x = float(self.width)
+        max_y = float(self.max_stage_height)
+        if x0 < 0.0 or x1 < 0.0 or x0 > max_x or x1 > max_x:
+            raise ValueError(
+                f"Target rectangle x-coordinates ({x0}, {x1}) out of allowed bounds [0, {max_x}]"
+            )
+        if y0 < 0.0 or y1 < 0.0 or y0 > max_y or y1 > max_y:
+            raise ValueError(
+                f"Target rectangle y-coordinates ({y0}, {y1}) out of allowed bounds [0, {max_y}]"
+            )
+        if x1 < x0 or y1 < y0:
+            raise ValueError(
+                f"Target rectangle must satisfy x0 <= x1 and y0 <= y1, got ({x0}, {y0}, {x1}, {y1})"
+            )
+
+        self._last_target = (x0, y0, x1, y1)
         return [self._last_target]
 
     def _union_rect(self, rects: Sequence[Rect]) -> Rect:
@@ -263,7 +341,13 @@ class WebpageCanvas:
 
     def _ensure_stage_height(self, required_h: int) -> None:
         """Dynamically extend 16:9 stage downward when margin notes exceed document height."""
-        if self.aspect != "16:9" or required_h <= self.total_h:
+        if required_h <= self.total_h:
+            return
+        if required_h > self.max_stage_height:
+            raise ValueError(
+                f"Required stage height ({required_h}px) exceeds max_stage_height ({self.max_stage_height}px)"
+            )
+        if self.aspect != "16:9":
             return
         extra = required_h - self.total_h
         # Tile bottom 160px strip (keeps ruled margin spacing & seam shadow seamless)
@@ -1104,6 +1188,7 @@ class RoastCanvas(WebpageCanvas):
         sfx: Union[str, bool] = "auto",
         seed: int = 42,
         backend: str = "auto",
+        max_stage_height: int = MAX_STAGE_HEIGHT,
     ) -> None:
         super().__init__(
             doc_bgra=doc_bgra,
@@ -1114,4 +1199,5 @@ class RoastCanvas(WebpageCanvas):
             sfx=sfx,
             seed=seed,
             backend=backend,
+            max_stage_height=max_stage_height,
         )

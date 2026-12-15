@@ -102,6 +102,11 @@ from .roast_audio import (
     synthesize_sfx,
 )
 from .ingest import (
+    MAX_IMAGE_PIXELS,
+    MAX_PDF_PAGES,
+    MAX_PDF_RENDER_SCALE,
+    MAX_PDF_TOTAL_HEIGHT,
+    MAX_STAGE_HEIGHT,
     TextSpan,
     TextSpanIndex,
     ingest_html,
@@ -221,6 +226,11 @@ __all__ = [
     "SFXEvent",
     "RoastAudioTrack",
     "synthesize_sfx",
+    "MAX_STAGE_HEIGHT",
+    "MAX_IMAGE_PIXELS",
+    "MAX_PDF_PAGES",
+    "MAX_PDF_TOTAL_HEIGHT",
+    "MAX_PDF_RENDER_SCALE",
     "TextSpan",
     "TextSpanIndex",
     "ingest_html",
