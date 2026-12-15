@@ -529,6 +529,109 @@ class TestInkFlowEngine(unittest.TestCase):
                 mp4_9 = roast.render_mp4(os.path.join(tmp, "roast_9x16.mp4"), fps=10, hold_end_s=0.2, speed=2.0)
                 self.assertTrue(mp4_9.exists() and mp4_9.stat().st_size > 5000)
 
+    def test_v07_text_span_index_lookup_semantics_and_edge_cases(self):
+        from inkflow import TextSpan, TextSpanIndex
+
+        spans = [
+            TextSpan("AI", 10, 100, 30, 120),
+            TextSpan("agents", 40, 100, 100, 120),
+            TextSpan("—", 105, 100, 115, 120),  # punctuation-only -> normalizes to ""
+            TextSpan("speak", 120, 100, 170, 120),
+            TextSpan("neuralese", 10, 140, 110, 160),  # wrapped onto line 2
+            TextSpan("in", 120, 140, 140, 160),
+            TextSpan("AI", 10, 180, 30, 200),
+            TextSpan("agents", 40, 180, 100, 200),
+            TextSpan("supercomputer", 110, 180, 240, 200),
+            TextSpan("cloud", 10, 220, 60, 240),
+            TextSpan("governance", 70, 220, 170, 240),
+            TextSpan("abxd", 180, 220, 220, 240),
+            TextSpan("efyh", 230, 220, 270, 240),
+        ]
+        idx = TextSpanIndex(spans)
+
+        # Exact match + occurrence handling (including <= 0 and > count clamping)
+        r_first = idx.find_phrase("AI agents", occurrence=1)
+        r_second = idx.find_phrase("AI agents", occurrence=2)
+        self.assertEqual(r_first, [(10, 100, 100, 120)])
+        self.assertEqual(r_second, [(10, 180, 100, 200)])
+        self.assertEqual(idx.find_phrase("AI agents", occurrence=0), r_first)
+        self.assertEqual(idx.find_phrase("AI agents", occurrence=-3), r_first)
+        self.assertEqual(idx.find_phrase("AI agents", occurrence=99), r_second)
+
+        # Multi-line wrapped phrase
+        r_multi = idx.find_phrase("speak neuralese")
+        self.assertEqual(len(r_multi), 2)
+        self.assertEqual(r_multi[0], (120, 100, 170, 120))
+        self.assertEqual(r_multi[1], (10, 140, 110, 160))
+
+        # Single-token substring match
+        self.assertEqual(idx.find_phrase("computer"), [(110, 180, 240, 200)])
+
+        # Multi-token joined substring match
+        self.assertEqual(idx.find_phrase("cloud gover"), [(10, 220, 170, 240)])
+
+        # Fuzzy typo match (every word has a typo)
+        self.assertEqual(idx.find_phrase("clowd governnce"), [(10, 220, 170, 240)])
+
+        # Fuzzy match with zero shared 3-grams (falls back to pruned scan)
+        self.assertEqual(idx.find_phrase("abcd efgh"), [(180, 220, 270, 240)])
+
+        # Offset preserves lookup results with translated coordinates and reuses index structures
+        shifted = idx.offset(5.0, 56.0)
+        self.assertIs(shifted._norm, idx._norm)
+        self.assertIs(shifted._tok_pos, idx._tok_pos)
+        self.assertIs(shifted._trigram_pos, idx._trigram_pos)
+        self.assertIs(shifted._len_prefix, idx._len_prefix)
+        self.assertEqual(shifted.find_phrase("AI agents", occurrence=2), [(15.0, 236.0, 105.0, 256.0)])
+
+        # Error contracts: ValueError on empty/punctuation-only phrase, KeyError on absent phrase
+        with self.assertRaises(ValueError):
+            idx.find_phrase("... ---")
+        with self.assertRaises(KeyError):
+            idx.find_phrase("quantum banana spaceship turbo widget")
+
+    def test_v07_text_span_index_fuzzy_timing_regression(self):
+        import time
+        from inkflow import TextSpan, TextSpanIndex
+
+        vocab = [
+            "neural", "network", "gradient", "descent", "optimization", "transformer",
+            "attention", "mechanism", "vector", "matrix", "eigenvalue", "manifold",
+            "stochastic", "regularization", "inference", "latency", "throughput",
+            "compiler", "memory", "cache", "pipeline", "architecture", "benchmark",
+            "protocol", "consensus", "distributed", "kernel", "scheduler", "runtime",
+        ]
+        n_words = 2500
+        spans = []
+        for i in range(n_words):
+            word = vocab[(i * 7 + (i // 11)) % len(vocab)]
+            if i == n_words - 40:
+                word = "slipping"
+            elif i == n_words - 39:
+                word = "beyond"
+            elif i == n_words - 38:
+                word = "our"
+            elif i == n_words - 37:
+                word = "empirical"
+            elif i == n_words - 36:
+                word = "control"
+            x = float((i % 15) * 60)
+            y = float((i // 15) * 28)
+            spans.append(TextSpan(word, x, y, x + 50.0, y + 20.0))
+
+        idx = TextSpanIndex(spans)
+        t0 = time.perf_counter()
+        rects = idx.find_phrase("sliping beynd our empiricl contrl")
+        elapsed_s = time.perf_counter() - t0
+
+        self.assertGreaterEqual(len(rects), 1)
+        # Baseline unindexed fuzzy scan took ~1.95s on 2,500 words; indexed + pruned should be milliseconds.
+        self.assertLess(
+            elapsed_s,
+            0.35,
+            f"5-word fuzzy lookup on 2,500 words took {elapsed_s:.3f}s (expected << 1.95s baseline)",
+        )
+
 
     def test_v08_voice_bookmarks_papermap_and_story_canvas(self):
         import tempfile
