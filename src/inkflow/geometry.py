@@ -1,7 +1,10 @@
 """Hand-drawn stroke geometry, splines, wobble, and chemistry/notebook primitives."""
 
 import math
+import numpy as np
 from .palette import INK, CRIMSON
+
+_CATMULL_ROM_BASIS_CACHE: dict[int, np.ndarray] = {}
 
 
 def _hash_noise(i, seed=0):
@@ -9,56 +12,101 @@ def _hash_noise(i, seed=0):
     return (x - math.floor(x)) * 2.0 - 1.0
 
 
+def _catmull_rom_basis(samples_per_seg: int) -> np.ndarray:
+    basis = _CATMULL_ROM_BASIS_CACHE.get(samples_per_seg)
+    if basis is None:
+        if samples_per_seg <= 0:
+            basis = np.empty((0, 4), dtype=np.float64)
+        else:
+            t = np.arange(samples_per_seg, dtype=np.float64) / samples_per_seg
+            t2 = t * t
+            t3 = t2 * t
+            basis = 0.5 * np.column_stack(
+                (
+                    -t + 2.0 * t2 - t3,
+                    2.0 - 5.0 * t2 + 3.0 * t3,
+                    t + 4.0 * t2 - 3.0 * t3,
+                    -t2 + t3,
+                )
+            )
+        _CATMULL_ROM_BASIS_CACHE[samples_per_seg] = basis
+    return basis
+
+
+def _catmull_rom_chain_np(pts, samples_per_seg: int = 5) -> np.ndarray:
+    arr = np.asarray(pts, dtype=np.float64)
+    n = len(arr)
+    if n < 3:
+        return arr.copy()
+    ext = np.empty((n + 2, 2), dtype=np.float64)
+    ext[0] = arr[0]
+    ext[1:-1] = arr
+    ext[-1] = arr[-1]
+    ctrl = np.stack((ext[:-3], ext[1:-2], ext[2:-1], ext[3:]), axis=1)
+    basis = _catmull_rom_basis(samples_per_seg)
+    interp = (basis @ ctrl).reshape(-1, 2)
+    out = np.empty((len(interp) + 1, 2), dtype=np.float64)
+    out[:-1] = interp
+    out[-1] = arr[-1]
+    return out
+
+
 def catmull_rom_chain(pts, samples_per_seg=5):
     """Smooth a polyline with a Catmull-Rom spline."""
     if len(pts) < 3:
         return list(pts)
-    ext = [pts[0]] + list(pts) + [pts[-1]]
-    out = []
-    for i in range(1, len(ext) - 2):
-        p0, p1, p2, p3 = ext[i - 1], ext[i], ext[i + 1], ext[i + 2]
-        for s in range(samples_per_seg):
-            t = s / samples_per_seg
-            t2, t3 = t * t, t * t * t
-            x = 0.5 * (
-                (2 * p1[0])
-                + (-p0[0] + p2[0]) * t
-                + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
-                + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3
-            )
-            y = 0.5 * (
-                (2 * p1[1])
-                + (-p0[1] + p2[1]) * t
-                + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
-                + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3
-            )
-            out.append((x, y))
-    out.append(pts[-1])
-    return out
+    out = _catmull_rom_chain_np(pts, samples_per_seg)
+    return list(zip(out[:, 0].tolist(), out[:, 1].tolist()))
+
+
+def _wobble_edge_taper(n: int) -> np.ndarray:
+    if n < 2:
+        return np.zeros(n, dtype=np.float64)
+    if n <= 4:
+        return np.full(n, 0.5, dtype=np.float64)
+    idx = np.arange(n, dtype=np.float64)
+    return np.minimum(1.0, np.minimum(idx / 3.0, (n - 1 - idx) / 3.0))
+
+
+def _apply_hand_wobble_batch(xs, ys, idx, edge, seeds, amp):
+    """Vectorized hand-tremor perturbation over flat coordinate arrays."""
+    vx = np.sin((idx * 1.37) * 12.9898 + seeds * 78.233) * 43758.5453
+    vy = np.sin((idx * 1.91) * 12.9898 + (seeds + 17) * 78.233) * 43758.5453
+    nx = ((vx - np.floor(vx)) * 2.0 - 1.0) * amp * edge
+    ny = ((vy - np.floor(vy)) * 2.0 - 1.0) * amp * edge
+    return xs + nx, ys + ny
 
 
 def add_hand_wobble(pts, amp=0.45, seed=1):
     """Apply deterministic organic hand-tremor perturbation tapered at stroke ends."""
-    if len(pts) < 2 or amp <= 0:
+    n = len(pts)
+    if n < 2 or amp <= 0:
         return list(pts)
-    out = []
-    for i, (x, y) in enumerate(pts):
-        edge = min(1.0, i / 3.0, (len(pts) - 1 - i) / 3.0) if len(pts) > 4 else 0.5
-        out.append(
-            (
-                x + _hash_noise(i * 1.37, seed) * amp * edge,
-                y + _hash_noise(i * 1.91, seed + 17) * amp * edge,
-            )
-        )
-    return out
+    arr = np.asarray(pts, dtype=np.float64)
+    idx = np.arange(n, dtype=np.float64)
+    edge = _wobble_edge_taper(n)
+    out_x, out_y = _apply_hand_wobble_batch(arr[:, 0], arr[:, 1], idx, edge, seed, amp)
+    return list(zip(out_x.tolist(), out_y.tolist()))
 
 
 def stroke_length(pts):
     """Compute Euclidean arc length of a 2D polyline."""
-    return sum(
-        math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
-        for i in range(1, len(pts))
-    )
+    n = len(pts)
+    if n < 2:
+        return 0.0
+    if n == 2:
+        return math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+    if isinstance(pts, np.ndarray):
+        diffs = pts[1:] - pts[:-1]
+        return float(np.hypot(diffs[:, 0], diffs[:, 1]).sum())
+    it = iter(pts)
+    px, py = next(it)
+    total = 0.0
+    hypot = math.hypot
+    for x, y in it:
+        total += hypot(x - px, y - py)
+        px, py = x, y
+    return total
 
 
 def _circle_pts(cx, cy, r, n=14):

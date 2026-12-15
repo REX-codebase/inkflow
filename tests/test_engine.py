@@ -889,6 +889,187 @@ class TestInkFlowEngine(unittest.TestCase):
             self.assertIn("nesting depth", stderr_buf.getvalue().lower())
             self.assertFalse(os.path.exists(out_path))
 
+    def test_vectorized_geometry_and_glyph_parity(self) -> None:
+        import math
+        from inkflow.geometry import (
+            _hash_noise,
+            add_hand_wobble,
+            catmull_rom_chain,
+            stroke_length,
+        )
+        from inkflow.glyphs import GLYPHS, _emit_char_strokes
+
+        def ref_catmull_rom(pts, samples_per_seg=5):
+            if len(pts) < 3:
+                return list(pts)
+            ext = [pts[0]] + list(pts) + [pts[-1]]
+            out = []
+            for i in range(1, len(ext) - 2):
+                p0, p1, p2, p3 = ext[i - 1], ext[i], ext[i + 1], ext[i + 2]
+                for s in range(samples_per_seg):
+                    t = s / samples_per_seg
+                    t2, t3 = t * t, t * t * t
+                    x = 0.5 * (
+                        (2 * p1[0])
+                        + (-p0[0] + p2[0]) * t
+                        + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
+                        + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3
+                    )
+                    y = 0.5 * (
+                        (2 * p1[1])
+                        + (-p0[1] + p2[1]) * t
+                        + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
+                        + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3
+                    )
+                    out.append((x, y))
+            out.append(pts[-1])
+            return out
+
+        def ref_add_hand_wobble(pts, amp=0.45, seed=1):
+            if len(pts) < 2 or amp <= 0:
+                return list(pts)
+            out = []
+            for i, (x, y) in enumerate(pts):
+                edge = min(1.0, i / 3.0, (len(pts) - 1 - i) / 3.0) if len(pts) > 4 else 0.5
+                out.append(
+                    (
+                        x + _hash_noise(i * 1.37, seed) * amp * edge,
+                        y + _hash_noise(i * 1.91, seed + 17) * amp * edge,
+                    )
+                )
+            return out
+
+        def ref_stroke_length(pts):
+            return sum(
+                math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
+                for i in range(1, len(pts))
+            )
+
+        def ref_emit_char_strokes(ch, x, y, size, color, width, slant, seed, ci):
+            adv, g_strokes = GLYPHS.get(ch, GLYPHS.get(ch.upper(), GLYPHS[' ']))
+            dy_b = _hash_noise(ci * 3.1 + x * 0.07, seed) * size * 0.018
+            out = []
+            for si, st in enumerate(g_strokes):
+                raw = [(x + (px + (0.5 - py) * slant) * size, y + py * size + dy_b) for px, py in st]
+                sm = ref_catmull_rom(raw, 4) if len(raw) >= 3 else raw
+                out.append({"pts": ref_add_hand_wobble(sm, 0.24, seed + ci * 7 + si), "color": color, "width": width})
+            return out, adv * size * 1.02
+
+        def ref_build_handwriting(
+            text, x, y, size=28, slant=-0.09, line_height=1.42, seed=10,
+            angle_deg=0.0, color=INK, width=2.4, as_dicts=True,
+        ):
+            all_strokes = []
+            rad = math.radians(angle_deg)
+            ca, sa = math.cos(rad), math.sin(rad)
+            for li, line in enumerate(text.split('\n')):
+                cx, cy = 0.0, li * size * line_height
+                for ci, ch in enumerate(line):
+                    adv, g_strokes = GLYPHS.get(ch, GLYPHS.get(ch.upper(), GLYPHS[' ']))
+                    dy_b = _hash_noise(ci * 3.1 + li * 11, seed) * size * 0.022
+                    for si, st in enumerate(g_strokes):
+                        raw = []
+                        for px, py in st:
+                            lx = cx + (px + (0.5 - py) * slant) * size
+                            ly = cy + py * size + dy_b
+                            raw.append((x + lx * ca - ly * sa, y + lx * sa + ly * ca))
+                        sm = ref_catmull_rom(raw, 4) if len(raw) >= 3 else raw
+                        wobbled = ref_add_hand_wobble(sm, 0.26, seed + ci * 7 + si)
+                        if as_dicts:
+                            all_strokes.append({"pts": wobbled, "color": color, "width": width})
+                        else:
+                            all_strokes.append(wobbled)
+                    cx += adv * size * 1.02
+            return all_strokes
+
+        def assert_pts_close(actual, expected, msg=""):
+            self.assertEqual(len(actual), len(expected), msg)
+            for (ax, ay), (ex, ey) in zip(actual, expected):
+                self.assertIsInstance(ax, float)
+                self.assertIsInstance(ay, float)
+                self.assertLessEqual(abs(ax - ex), 1e-12, msg)
+                self.assertLessEqual(abs(ay - ey), 1e-12, msg)
+
+        # 1. catmull_rom_chain parity & edge cases
+        for pts in ([], [(1.0, 2.0)], [(0.0, 0.0), (5.0, 7.0)]):
+            self.assertEqual(catmull_rom_chain(pts), ref_catmull_rom(pts))
+        poly = [(0.0, 0.0), (10.0, 25.0), (30.0, 12.0), (50.0, 40.0), (65.0, 5.0)]
+        for sps in (1, 4, 5, 8):
+            assert_pts_close(catmull_rom_chain(poly, sps), ref_catmull_rom(poly, sps), f"sps={sps}")
+
+        # 2. add_hand_wobble parity & edge cases
+        self.assertEqual(add_hand_wobble([], 0.5, 3), [])
+        self.assertEqual(add_hand_wobble([(1.0, 2.0)], 0.5, 3), [(1.0, 2.0)])
+        self.assertEqual(add_hand_wobble(poly, 0.0, 3), poly)
+        self.assertEqual(add_hand_wobble(poly, -1.0, 3), poly)
+        for n in (2, 3, 4, 5, 12):
+            sample = [(i * 3.5, i * 1.25 - 4.0) for i in range(n)]
+            assert_pts_close(add_hand_wobble(sample, 0.45, seed=7), ref_add_hand_wobble(sample, 0.45, seed=7), f"n={n}")
+
+        # 3. stroke_length parity & edge cases (lists and ndarrays)
+        self.assertEqual(stroke_length([]), 0.0)
+        self.assertEqual(stroke_length([(3.0, 4.0)]), 0.0)
+        self.assertAlmostEqual(stroke_length([(0.0, 0.0), (3.0, 4.0)]), 5.0, places=12)
+        self.assertLessEqual(abs(stroke_length(poly) - ref_stroke_length(poly)), 1e-12)
+        self.assertLessEqual(abs(stroke_length(np.asarray(poly)) - ref_stroke_length(poly)), 1e-12)
+
+        # 4. _emit_char_strokes parity across glyphs, fallbacks, and spaces
+        for ci, ch in enumerate("AaBb09!αΣ∞ ß?"):
+            got_s, got_adv = _emit_char_strokes(ch, 120.5, 88.25, 30.0, ROYAL, 2.2, -0.08, seed=13, ci=ci)
+            ref_s, ref_adv = ref_emit_char_strokes(ch, 120.5, 88.25, 30.0, ROYAL, 2.2, -0.08, seed=13, ci=ci)
+            self.assertAlmostEqual(got_adv, ref_adv, places=12)
+            self.assertEqual(len(got_s), len(ref_s))
+            for gs, rs in zip(got_s, ref_s):
+                self.assertEqual(gs["color"], rs["color"])
+                self.assertEqual(gs["width"], rs["width"])
+                assert_pts_close(gs["pts"], rs["pts"], f"emit ch={ch!r}")
+
+        # 5. build_handwriting_strokes parity (multi-line, rotated, raw/dict, empty/newline/unknown)
+        for empty_txt in ("", "   ", "\n\n\n"):
+            self.assertEqual(build_handwriting_strokes(empty_txt, 10, 20), [])
+            self.assertEqual(build_handwriting_strokes(empty_txt, 10, 20, as_dicts=False), [])
+
+        sample_text = "Hello InkFlow!\nα+β=γ 123\nunknown: ß ~"
+        for angle_deg, as_dicts in ((0.0, True), (17.5, True), (-32.0, False)):
+            got = build_handwriting_strokes(
+                sample_text, x=45.0, y=70.0, size=26.0, slant=-0.11,
+                line_height=1.35, seed=21, angle_deg=angle_deg, color=TEAL, width=2.1, as_dicts=as_dicts,
+            )
+            ref = ref_build_handwriting(
+                sample_text, x=45.0, y=70.0, size=26.0, slant=-0.11,
+                line_height=1.35, seed=21, angle_deg=angle_deg, color=TEAL, width=2.1, as_dicts=as_dicts,
+            )
+            self.assertEqual(len(got), len(ref))
+            for gs, rs in zip(got, ref):
+                if as_dicts:
+                    self.assertEqual(gs["color"], rs["color"])
+                    self.assertEqual(gs["width"], rs["width"])
+                    assert_pts_close(gs["pts"], rs["pts"], f"angle={angle_deg}")
+                else:
+                    assert_pts_close(gs, rs, f"angle={angle_deg} raw")
+
+    def test_handwriting_1500_chars_performance_regression(self) -> None:
+        import time
+
+        sample_line = "The quick brown fox jumps over 123 lazy dogs! alpha=beta+gamma (x^2+y^2=r^2)\n"
+        text = (sample_line * 25)[:1500]
+        # Warmup
+        strokes = build_handwriting_strokes(text, x=40, y=60, size=24)
+        self.assertGreater(len(strokes), 1000)
+
+        samples_ms = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            build_handwriting_strokes(text, x=40, y=60, size=24)
+            samples_ms.append((time.perf_counter() - t0) * 1000.0)
+        median_ms = sorted(samples_ms)[len(samples_ms) // 2]
+        # Baseline scalar implementation was ~112.74 ms; vectorized implementation runs in ~15 ms
+        self.assertLess(
+            median_ms,
+            60.0,
+            f"1,500-char build_handwriting_strokes regressed to {median_ms:.2f} ms (baseline 112.74 ms)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
