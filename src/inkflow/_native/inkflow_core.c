@@ -248,20 +248,6 @@ INKFLOW_API int32_t inkflow_tile_restore(
 /* ============================================================================
  * 3. ANALYTIC TAPERED CAPSULE SDF RASTERIZER WITH MAX-COVERAGE UNION
  * ========================================================================== */
-static uint8_t *g_cov_scratch = NULL;
-static size_t g_cov_cap = 0;
-
-static uint8_t *ensure_cov_scratch(size_t needed) {
-    if (needed > g_cov_cap) {
-        size_t new_cap = needed + (needed >> 1) + 4096u;
-        uint8_t *tmp = (uint8_t *)realloc(g_cov_scratch, new_cap);
-        if (!tmp) return NULL;
-        g_cov_scratch = tmp;
-        g_cov_cap = new_cap;
-    }
-    return g_cov_scratch;
-}
-
 static void raster_capsule_to_cov(
     uint8_t *cov_buf,
     int32_t bx0,
@@ -400,10 +386,16 @@ INKFLOW_API void inkflow_draw_strokes(
         float tip_y = pts_y[i0] - offset_y;
 
         if (bw > 0 && bh > 0) {
+            if ((size_t)bw > SIZE_MAX / (size_t)bh) return;
             size_t area = (size_t)bw * (size_t)bh;
-            uint8_t *cov_buf = ensure_cov_scratch(area);
-            if (!cov_buf) return;
-            memset(cov_buf, 0, area);
+            uint8_t stack_cov[16384];
+            uint8_t *cov_buf = stack_cov;
+            if (area <= sizeof(stack_cov)) {
+                memset(cov_buf, 0, area);
+            } else {
+                cov_buf = (uint8_t *)calloc(area, 1u);
+                if (!cov_buf) return;
+            }
 
             for (uint32_t i = i0; i + 1u < i1; ++i) {
                 float cur = prefix_len[i];
@@ -451,6 +443,7 @@ INKFLOW_API void inkflow_draw_strokes(
                     blend_pixel_over(drow + (size_t)lx * 4u, sb, sg, sr, a);
                 }
             }
+            if (cov_buf != stack_cov) free(cov_buf);
             mark_dirty_rect(dirty_bits, num_words, W, H, bx0, by0, bx1, by1);
         }
 
@@ -790,10 +783,14 @@ INKFLOW_API void inkflow_fill_polygon_mask(
     /* 4x vertical supersampling per scanline for clean anti-aliased polygon edges */
     size_t stride = (size_t)W * 4u;
     int32_t bw = bx1 - bx0;
-    uint8_t *cov_row = ensure_cov_scratch((size_t)bw);
-    if (!cov_row) {
-        if (nodes != stack_nodes) free(nodes);
-        return;
+    uint8_t stack_cov[4096];
+    uint8_t *cov_row = stack_cov;
+    if ((size_t)bw > sizeof(stack_cov)) {
+        cov_row = (uint8_t *)malloc((size_t)bw);
+        if (!cov_row) {
+            if (nodes != stack_nodes) free(nodes);
+            return;
+        }
     }
 
     static const float sub_y[4] = { 0.125f, 0.375f, 0.625f, 0.875f };
@@ -866,12 +863,11 @@ INKFLOW_API void inkflow_fill_polygon_mask(
         }
     }
 
+    if (cov_row != stack_cov) free(cov_row);
     if (nodes != stack_nodes) free(nodes);
     mark_dirty_rect(dirty_bits, num_words, W, H, bx0, by0, bx1, by1);
 }
 
 INKFLOW_API void inkflow_free_scratch(void) {
-    free(g_cov_scratch);
-    g_cov_scratch = NULL;
-    g_cov_cap = 0;
+    /* No-op: scratch buffers are now allocated per call. Kept for ABI compatibility. */
 }
