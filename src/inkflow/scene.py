@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -9,6 +10,7 @@ import cairo
 import cv2
 import numpy as np
 
+from ._ffmpeg import build_ffmpeg_command
 from ._mp4_stream import stream_bgra_to_mp4
 from .geometry import stroke_length
 from .native_backend import NativeWhiteboardScene, native_available
@@ -323,39 +325,32 @@ class IncrementalWhiteboardScene:
                 offset_y_fn=offset_y_fn,
                 speed=speed,
             )
-        from PIL import Image
+        from ._gif import StreamingGifWriter, bgra_to_pil_rgb
+
+        if speed <= 0.0:
+            raise ValueError(f"speed must be > 0, got {speed}")
 
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        self.reset()
-        if speed <= 0.0:
-            raise ValueError(f"speed must be > 0, got {speed}")
         n_frames = max(2, int(round(fps * (duration_s / speed))))
-        frame_ms = int(round(1000 / fps))
-        pil_frames = []
-        durations = []
+        frame_ms = 1000.0 / fps
 
-        for i in range(n_frames):
-            t = i / (n_frames - 1)
-            oy = offset_y_fn(t) if offset_y_fn is not None else 0.0
-            bgra, _ = self.render_frame(t, offset_y=oy)
-            rgb = bgra[:, :, [2, 1, 0]]
-            pil_frames.append(Image.fromarray(rgb, mode="RGB"))
-            durations.append(frame_ms)
+        # Sample final frame once for the shared MEDIANCUT palette, then reset for streaming
+        self.reset()
+        end_oy = offset_y_fn(1.0) if offset_y_fn is not None else 0.0
+        ref_bgra, _ = self.render_frame(1.0, offset_y=end_oy)
+        ref_rgb = bgra_to_pil_rgb(ref_bgra)
+        self.reset()
 
-        if hold_end_s > 0:
-            durations[-1] = int(round(hold_end_s * 1000))
+        with StreamingGifWriter(out, ref_rgb, colors=colors, loop=0) as writer:
+            del ref_rgb
+            for i in range(n_frames):
+                t = i / (n_frames - 1)
+                oy = offset_y_fn(t) if offset_y_fn is not None else 0.0
+                bgra, _ = self.render_frame(t, offset_y=oy)
+                dur_ms = (hold_end_s * 1000.0) if (i == n_frames - 1 and hold_end_s > 0) else frame_ms
+                writer.add_bgra_frame(bgra, duration_ms=dur_ms)
 
-        palette_img = pil_frames[-1].quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
-        quantized = [f.quantize(palette=palette_img, dither=Image.Dither.NONE) for f in pil_frames]
-        quantized[0].save(
-            str(out),
-            save_all=True,
-            append_images=quantized[1:],
-            duration=durations,
-            loop=0,
-            optimize=True,
-        )
         return out
 
     def render_mp4(
@@ -381,31 +376,37 @@ class IncrementalWhiteboardScene:
                 offset_y_fn=offset_y_fn,
                 speed=speed,
             )
-        out = Path(out_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        self.reset()
         out_h = self.viewport_h if self.viewport_h is not None else self.H
         if speed <= 0.0:
             raise ValueError(f"speed must be > 0, got {speed}")
         n_draw = max(2, int(round(fps * (duration_s / speed))))
         n_hold = max(0, int(round(fps * hold_end_s)))
 
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-f", "rawvideo",
-            "-vcodec", "rawvideo",
-            "-pix_fmt", "bgra",
-            "-s", f"{self.W}x{out_h}",
-            "-r", str(fps),
-            "-i", "-",
+        inputs: List[Tuple[Sequence[str], Optional[Union[str, Path]]]] = [
+            (
+                [
+                    "-f", "rawvideo",
+                    "-vcodec", "rawvideo",
+                    "-pix_fmt", "bgra",
+                    "-s", f"{self.W}x{out_h}",
+                    "-r", str(fps),
+                ],
+                None,
+            )
         ]
+        output_args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)]
         if audio_path is not None:
-            cmd.extend(["-i", str(audio_path)])
-        cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)])
-        if audio_path is not None:
-            cmd.extend(["-c:a", "aac", "-shortest"])
-        cmd.append(str(out))
+            inputs.append(([], audio_path))
+            output_args.extend(["-c:a", "aac", "-shortest"])
+
+        cmd, out = build_ffmpeg_command(
+            inputs=inputs,
+            output_args=output_args,
+            output_path=out_path,
+            allow_pipe=True,
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self.reset()
 
         def _iter_frames() -> Iterator[np.ndarray]:
             last_frame: Optional[np.ndarray] = None
