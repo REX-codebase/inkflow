@@ -889,6 +889,167 @@ class TestInkFlowEngine(unittest.TestCase):
             self.assertIn("nesting depth", stderr_buf.getvalue().lower())
             self.assertFalse(os.path.exists(out_path))
 
+    def test_mathjax_ast_reuse_and_memoized_measurement_parity(self) -> None:
+        from inkflow.layout import NotebookCanvas
+        from inkflow.mathjax import (
+            _build_mathjax_strokes_from_ast,
+            _measure_bbox,
+            _parse_and_fit_mathjax,
+            _parse_mathjax,
+        )
+
+        # 1. Memoized vs unmemoized _measure_bbox & _build_mathjax_strokes_from_ast parity
+        cases = [
+            r"\anchor{a1}{\frac{1}{2}} + \boxed{\sqrt[3]{x^2 + \frac{1}{y}}}",
+            r"\begin{pmatrix} a & b & c \\ d \\ e & f \end{pmatrix}",
+            r"\left(\frac{1}{1 + \frac{1}{1 + \frac{1}{x}}}\right)",
+            r"\vec{E} + \hat{k} + \bar{x} + \dot{q} + \ddot{q}",
+            r"A \xrightarrow[\Delta]{k_1} B \xrightleftharpoons[k_{-1}]{k_2} C",
+            r"CH_3-C\updouble{O}-CH_2-C\downbond{OH}H_2",
+        ]
+        for expr in cases:
+            ast = _parse_mathjax(expr)
+            bb_unmemo = _measure_bbox(ast, 30.0)
+            bbox_memo = {}
+            matrix_memo = {}
+            bb_memo = _measure_bbox(ast, 30.0, bbox_memo=bbox_memo, matrix_memo=matrix_memo)
+            self.assertEqual(bb_memo, bb_unmemo)
+
+            # Empty fallback lists from ragged matrices must never enter bbox_memo
+            empty_sentinel: list = []
+            self.assertEqual(_measure_bbox(empty_sentinel, 30.0, bbox_memo=bbox_memo), BBox(0.0, 0.0, 30.0))
+            self.assertNotIn((id(empty_sentinel), 30.0), bbox_memo)
+
+            # Compare fresh unmemoized emission against pre-populated memo emission
+            st_ref, w_ref, anc_ref = _build_mathjax_strokes_from_ast(
+                ast, x=40.0, y=80.0, size=30.0, seed=19, bbox_memo=None, matrix_memo=None
+            )
+            st_mem, w_mem, anc_mem = _build_mathjax_strokes_from_ast(
+                ast, x=40.0, y=80.0, size=30.0, seed=19, bbox_memo=bbox_memo, matrix_memo=matrix_memo
+            )
+            self.assertEqual(w_mem, w_ref)
+            self.assertEqual(anc_mem, anc_ref)
+            self.assertEqual(st_mem, st_ref)
+
+        # 2. NotebookCanvas title, boxed math, downscaled math, and arrow label exact parity
+        nb = NotebookCanvas(width=640, height=1200, margin_left=40, margin_right=40, margin_top=40, seed=7)
+        title_expr = r"\mathbf{Section\ 1:\ \frac{a}{b}}"
+        tbox = nb.title(title_expr, size=40.0, highlight=True, underline=True, seed=101)
+        expected_t_bb = measure_mathjax_bbox(title_expr, size=40.0)
+        expected_t_st, expected_t_w, expected_t_anc = build_mathjax_strokes(
+            title_expr, x=tbox.x0, y=40.0 - expected_t_bb.top, size=40.0, width=max(2.0, 40.0 * 0.068), seed=101
+        )
+        self.assertEqual(tbox.x1, tbox.x0 + expected_t_w)
+        self.assertEqual(dict(tbox), expected_t_anc)
+        self.assertEqual(nb._items[1][1], expected_t_st)
+
+        # Downscaled boxed math (bb.width > max_w) must re-measure at eff_size exactly
+        long_expr = r"\anchor{lhs}{a_1 + a_2 + a_3 + a_4} = \frac{b_1 + b_2 + b_3 + b_4 + b_5 + b_6}{c_1 + c_2 + c_3}"
+        full_long = rf"\boxed{{{long_expr}}}"
+        raw_w = measure_mathjax_width(full_long, size=36.0)
+        self.assertGreater(raw_w, nb.max_w)
+        eff_size = 36.0 * (nb.max_w / raw_w)
+        expected_m_bb = measure_mathjax_bbox(full_long, size=eff_size)
+        y_before = nb.cursor_y
+        mbox = nb.math(long_expr, size=36.0, boxed=True, seed=202)
+        expected_m_st, expected_m_w, expected_m_anc = build_mathjax_strokes(
+            full_long,
+            x=mbox.x0,
+            y=y_before - expected_m_bb.top,
+            size=eff_size,
+            width=max(1.6, eff_size * 0.072),
+            seed=202,
+        )
+        self.assertEqual(mbox.x1, mbox.x0 + expected_m_w)
+        self.assertEqual(mbox.y0, y_before)
+        self.assertEqual(mbox.y1, (y_before - expected_m_bb.top) + expected_m_bb.bottom)
+        self.assertEqual(dict(mbox), expected_m_anc)
+        self.assertEqual(nb._items[-1][1], expected_m_st)
+
+        # Arrow with MathJax label
+        arr_label = r"\frac{d}{dt}"
+        nb.arrow(tbox, mbox, label=arr_label, label_size=22.0, seed=303)
+        arr_label_strokes = nb._items[-1][1]
+        ast_lbl, eff_lbl, bb_lbl, _, _ = _parse_and_fit_mathjax(arr_label, 22.0)
+        self.assertEqual(eff_lbl, 22.0)
+        self.assertEqual(bb_lbl, measure_mathjax_bbox(arr_label, size=22.0))
+        self.assertGreater(len(arr_label_strokes), 0)
+
+    def test_mathjax_single_parse_and_linear_measure_call_counts(self) -> None:
+        from unittest import mock
+        import inkflow.mathjax as mj
+        from inkflow.layout import NotebookCanvas
+
+        orig_parse = mj._parse_mathjax
+        orig_measure = mj._measure_bbox
+
+        def count_top_parses(fn):
+            top_parses = 0
+
+            def wrapped_parse(expr: str, _depth: int = 0):
+                nonlocal top_parses
+                if _depth == 0:
+                    top_parses += 1
+                return orig_parse(expr, _depth=_depth)
+
+            with mock.patch.object(mj, "_parse_mathjax", side_effect=wrapped_parse):
+                fn()
+            return top_parses
+
+        nb = NotebookCanvas(width=800, height=1200, margin_left=40, margin_right=40, margin_top=40)
+        # Fitted title -> exactly 1 top-level parse
+        self.assertEqual(count_top_parses(lambda: nb.title(r"\mathbf{Short\ Title}", size=36.0)), 1)
+        # Downscaled title -> still exactly 1 top-level parse
+        self.assertEqual(
+            count_top_parses(lambda: nb.title(r"\mathbf{" + r"A + " * 40 + r"B}", size=48.0)),
+            1,
+        )
+        # Fitted math -> exactly 1 top-level parse
+        b1 = None
+
+        def add_fitted():
+            nonlocal b1
+            b1 = nb.math(r"\frac{a^2 + b^2}{c^2} = 1", size=32.0, boxed=True)
+
+        self.assertEqual(count_top_parses(add_fitted), 1)
+
+        # Downscaled math -> still exactly 1 top-level parse
+        b2 = None
+
+        def add_downscaled():
+            nonlocal b2
+            b2 = nb.math(r"x_1 + " * 35 + r"x_{36} = 0", size=40.0, boxed=True)
+
+        self.assertEqual(count_top_parses(add_downscaled), 1)
+
+        # Arrow with label -> exactly 1 top-level parse
+        self.assertEqual(count_top_parses(lambda: nb.arrow(b1, b2, label=r"\vec{F} = m\vec{a}")), 1)
+
+        # Nested \frac must scale linearly (not quadratically) in _measure_bbox calls
+        def continued_frac(depth: int) -> str:
+            expr = "1"
+            for _ in range(depth):
+                expr = rf"1 + \frac{{1}}{{{expr}}}"
+            return expr
+
+        counts = {}
+        for d in (1, 12, 24):
+            expr = continued_frac(d)
+            calls = 0
+
+            def wrapped_measure(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return orig_measure(*args, **kwargs)
+
+            with mock.patch.object(mj, "_measure_bbox", side_effect=wrapped_measure):
+                build_mathjax_strokes(expr, x=20.0, y=100.0, size=32.0)
+            counts[d] = calls
+
+        # Memoized continued fraction of depth D does 4*D - 2 calls (linear), not D*(D+1) = 600 at D=24
+        self.assertLessEqual(counts[24], 5 * 24)
+        self.assertLess(counts[24] / max(1, counts[12]), 2.5)
+
 
 if __name__ == "__main__":
     unittest.main()
