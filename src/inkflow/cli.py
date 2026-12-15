@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from pathlib import Path
 from typing import Optional, Sequence
@@ -16,12 +17,17 @@ from .scene import IncrementalWhiteboardScene, schedule_sequential
 def _cmd_render(args: argparse.Namespace) -> int:
     color = COLOR_MAP.get(args.color.lower(), INK)
     W, H = args.width, args.height
-    _, paper = create_notebook_paper_surface(W, H, ruled=not args.plain)
 
-    bb = measure_mathjax_bbox(args.expr, size=args.size)
-    x = max(20.0, (W - bb.width) * 0.5)
-    y = max(20.0 - bb.top, (H - bb.height) * 0.5 - bb.top)
-    strokes, _, _ = build_mathjax_strokes(args.expr, x=x, y=y, size=args.size, color=color, width=args.stroke_width)
+    try:
+        bb = measure_mathjax_bbox(args.expr, size=args.size)
+        x = max(20.0, (W - bb.width) * 0.5)
+        y = max(20.0 - bb.top, (H - bb.height) * 0.5 - bb.top)
+        strokes, _, _ = build_mathjax_strokes(args.expr, x=x, y=y, size=args.size, color=color, width=args.stroke_width)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    _, paper = create_notebook_paper_surface(W, H, ruled=not args.plain)
 
     raw_items = []
     if args.highlight:
