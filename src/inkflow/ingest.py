@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import difflib
+import ipaddress
 import re
+import socket
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple, Union
+from urllib.parse import urljoin, urlsplit
 
 import cv2
 import numpy as np
@@ -418,6 +421,82 @@ _PLAYWRIGHT_WORD_RECTS_JS = """
 """
 
 
+_ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+_MAX_REDIRECTS = 10
+
+
+def _is_globally_routable_ip(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
+    """Return True only if ``ip`` is a globally routable unicast address."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_globally_routable_ip(ip.ipv4_mapped)
+        if ip.sixtofour is not None and not _is_globally_routable_ip(ip.sixtofour):
+            return False
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def validate_url(url: str, *, allow_private_network: bool = False) -> str:
+    """Validate that ``url`` uses ``http``/``https`` and resolves only to globally routable IPs.
+
+    Raises ``ValueError`` for disallowed schemes (e.g. ``file://``, ``data:``, ``javascript:``),
+    missing hostnames, unresolvable hosts, or any loopback/private/link-local/multicast/reserved IP.
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("URL must be a non-empty string")
+    cleaned = url.strip()
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_URL_SCHEMES:
+        raise ValueError(f"Unsupported URL scheme {parsed.scheme!r}; only http and https are allowed")
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError(f"URL is missing a hostname: {cleaned!r}")
+
+    # Validate port syntax/range if explicitly supplied
+    port = parsed.port or (443 if scheme == "https" else 80)
+
+    if allow_private_network:
+        return cleaned
+
+    host_no_zone = hostname.split("%", 1)[0]
+    try:
+        literal_ip = ipaddress.ip_address(host_no_zone)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if not _is_globally_routable_ip(literal_ip):
+            raise ValueError(f"URL target IP {literal_ip} is not globally routable")
+        return cleaned
+
+    try:
+        addrinfo = socket.getaddrinfo(host_no_zone, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Unable to resolve hostname {hostname!r}: {exc}") from exc
+
+    if not addrinfo:
+        raise ValueError(f"Hostname {hostname!r} resolved to no addresses")
+
+    for _family, _socktype, _proto, _canonname, sockaddr in addrinfo:
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        resolved_ip = ipaddress.ip_address(raw_ip)
+        if not _is_globally_routable_ip(resolved_ip):
+            raise ValueError(
+                f"Hostname {hostname!r} resolved to non-global IP address {resolved_ip}"
+            )
+
+    return cleaned
+
+
 def _render_via_playwright(
     *,
     url: Optional[str] = None,
@@ -425,8 +504,16 @@ def _render_via_playwright(
     stage_w: int = 1260,
     max_height: int = 4200,
     timeout_ms: int = 25000,
+    allow_network: bool = True,
+    allow_javascript: bool = True,
+    allow_private_network: bool = False,
 ) -> Tuple[np.ndarray, TextSpanIndex]:
+    if url is not None:
+        url = validate_url(url, allow_private_network=allow_private_network)
+
     from playwright.sync_api import sync_playwright
+
+    blocked_nav_error: Optional[ValueError] = None
 
     with sync_playwright() as p:
         launch_kwargs: dict[str, Any] = {"headless": True}
@@ -435,18 +522,111 @@ def _render_via_playwright(
                 launch_kwargs["executable_path"] = exe
                 break
         browser = p.chromium.launch(**launch_kwargs)
-        page = browser.new_page(viewport={"width": stage_w, "height": 1080}, device_scale_factor=1)
-        if url is not None:
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-            page.wait_for_timeout(1200)
-        else:
-            assert html is not None
-            page.set_content(html, wait_until="load")
-            page.wait_for_timeout(200)
+        try:
+            page = browser.new_page(
+                viewport={"width": stage_w, "height": 1080},
+                device_scale_factor=1,
+                java_script_enabled=allow_javascript,
+            )
 
-        raw_spans = page.evaluate(_PLAYWRIGHT_WORD_RECTS_JS)
-        png_bytes = page.screenshot(full_page=True, type="png")
-        browser.close()
+            def _record_nav_block(route: Any, err: ValueError) -> None:
+                nonlocal blocked_nav_error
+                if (
+                    blocked_nav_error is None
+                    and route.request.is_navigation_request()
+                    and route.request.frame == page.main_frame
+                ):
+                    blocked_nav_error = err
+
+            def _handle_route(route: Any) -> None:
+                req_url = route.request.url
+                req_scheme = urlsplit(req_url).scheme.lower()
+
+                if not allow_network:
+                    if req_url == "about:blank" or (
+                        req_scheme == "data" and not route.request.is_navigation_request()
+                    ):
+                        route.continue_()
+                    else:
+                        _record_nav_block(
+                            route,
+                            ValueError(f"Outbound network request blocked in offline mode: {req_url!r}"),
+                        )
+                        route.abort("blockedbyclient")
+                    return
+
+                if req_url == "about:blank" or (
+                    req_scheme == "data" and not route.request.is_navigation_request()
+                ):
+                    route.continue_()
+                    return
+
+                cur_url = req_url
+                cur_method = route.request.method
+                for hop in range(_MAX_REDIRECTS + 1):
+                    try:
+                        cur_url = validate_url(cur_url, allow_private_network=allow_private_network)
+                    except ValueError as exc:
+                        _record_nav_block(route, exc)
+                        route.abort("blockedbyclient")
+                        return
+
+                    try:
+                        if hop == 0:
+                            resp = route.fetch(max_redirects=0, timeout=timeout_ms)
+                        else:
+                            fetch_kwargs: dict[str, Any] = {
+                                "url": cur_url,
+                                "method": cur_method,
+                                "max_redirects": 0,
+                                "timeout": timeout_ms,
+                            }
+                            if cur_method == "GET":
+                                fetch_kwargs["post_data"] = None
+                            resp = route.fetch(**fetch_kwargs)
+                    except Exception:
+                        route.abort("failed")
+                        return
+
+                    location = resp.headers.get("location")
+                    if 300 <= resp.status < 400 and location:
+                        next_url = urljoin(cur_url, location)
+                        if resp.status in (301, 302, 303) and cur_method == "POST":
+                            cur_method = "GET"
+                        resp.dispose()
+                        cur_url = next_url
+                        continue
+
+                    route.fulfill(response=resp)
+                    return
+
+                _record_nav_block(
+                    route,
+                    ValueError(f"Too many redirects while loading {req_url!r}"),
+                )
+                route.abort("blockedbyclient")
+
+            page.route("**/*", _handle_route)
+
+            if url is not None:
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                except Exception as exc:
+                    if blocked_nav_error is not None:
+                        raise blocked_nav_error from exc
+                    raise
+                page.wait_for_timeout(1200)
+                if blocked_nav_error is not None:
+                    raise blocked_nav_error
+            else:
+                assert html is not None
+                page.set_content(html, wait_until="load")
+                page.wait_for_timeout(200)
+
+            raw_spans = page.evaluate(_PLAYWRIGHT_WORD_RECTS_JS)
+            png_bytes = page.screenshot(full_page=True, type="png")
+        finally:
+            browser.close()
 
     arr = np.frombuffer(png_bytes, dtype=np.uint8)
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -468,11 +648,22 @@ def ingest_html(
     stage_w: int = 1260,
     max_height: int = 4200,
     use_browser: bool = True,
+    *,
+    allow_network: bool = False,
+    allow_javascript: bool = False,
+    allow_private_network: bool = False,
 ) -> Tuple[np.ndarray, TextSpanIndex]:
     """Render an HTML string to a BGRA stage buffer + ``TextSpanIndex``."""
     if use_browser:
         try:
-            return _render_via_playwright(html=html, stage_w=stage_w, max_height=max_height)
+            return _render_via_playwright(
+                html=html,
+                stage_w=stage_w,
+                max_height=max_height,
+                allow_network=allow_network,
+                allow_javascript=allow_javascript,
+                allow_private_network=allow_private_network,
+            )
         except Exception:
             pass
     return _fallback_render_html_pil(html, stage_w=stage_w)
@@ -483,9 +674,21 @@ def ingest_url(
     stage_w: int = 1260,
     max_height: int = 4200,
     timeout_ms: int = 25000,
+    *,
+    allow_javascript: bool = True,
+    allow_private_network: bool = False,
 ) -> Tuple[np.ndarray, TextSpanIndex]:
     """Fetch and render a live URL via headless Chromium to a BGRA stage buffer + ``TextSpanIndex``."""
-    return _render_via_playwright(url=url, stage_w=stage_w, max_height=max_height, timeout_ms=timeout_ms)
+    validate_url(url, allow_private_network=allow_private_network)
+    return _render_via_playwright(
+        url=url,
+        stage_w=stage_w,
+        max_height=max_height,
+        timeout_ms=timeout_ms,
+        allow_network=True,
+        allow_javascript=allow_javascript,
+        allow_private_network=allow_private_network,
+    )
 
 
 def ingest_pdf(

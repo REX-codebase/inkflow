@@ -11,7 +11,7 @@ import tempfile
 import warnings
 import wave
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -23,16 +23,35 @@ from ._ffmpeg import (
 )
 
 _BOOKMARK_RE = re.compile(r"""<bookmark\s+mark=["']([^"']+)["']\s*/>""")
-_SAFE_MOOD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_SAFE_MOOD_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+_SAFE_IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
 
 def _validate_mood_key(mood: str) -> str:
-    if not isinstance(mood, str) or not _SAFE_MOOD_RE.match(mood):
+    if not isinstance(mood, str) or not _SAFE_MOOD_RE.fullmatch(mood):
         raise ValueError(
             f"Invalid mood key {mood!r}: must start with an alphanumeric character "
             "and contain only ASCII letters, digits, underscores, or hyphens"
         )
     return mood
+
+
+def _validate_identifier(value: str, field: str) -> str:
+    """Validate that a speaker/mood/profile identifier is a safe single path segment."""
+    if not isinstance(value, str) or not _SAFE_IDENTIFIER_RE.fullmatch(value):
+        raise ValueError(
+            f"Invalid {field}: {value!r} (expected non-empty alphanumeric, '_' or '-' without path separators)"
+        )
+    return value
+
+
+def _resolve_contained_path(base_dir: Path, target: Path) -> Path:
+    """Resolve ``target`` and verify that it stays within ``base_dir``."""
+    resolved_base = base_dir.resolve()
+    resolved_target = target.resolve()
+    if not resolved_target.is_relative_to(resolved_base):
+        raise ValueError(f"Path {target!r} escapes base directory {base_dir!r}")
+    return resolved_target
 
 
 def parse_bookmarks(text: str) -> Tuple[str, List[Tuple[str, float]]]:
@@ -140,10 +159,22 @@ class VoiceProfile:
         ref = info.get("clean_ref_wav") or info.get("ref_wav")
         if not ref:
             return None
-        p = Path(ref)
-        if not p.is_absolute() and self.base_dir:
-            p = Path(self.base_dir) / p
-        return p if p.exists() else None
+        if not self.base_dir:
+            return None
+        if not isinstance(ref, (str, Path)):
+            raise ValueError(f"Invalid reference clip path: {ref!r}")
+        ref_str = str(ref)
+        if "\x00" in ref_str:
+            raise ValueError(f"Invalid reference clip path containing NUL byte: {ref!r}")
+        p = Path(ref_str)
+        win_p = PureWindowsPath(ref_str)
+        if p.is_absolute() or win_p.is_absolute():
+            raise ValueError(f"Absolute reference clip path is not allowed: {ref!r}")
+        if ".." in p.parts or ".." in win_p.parts:
+            raise ValueError(f"Parent directory traversal is not allowed in reference clip path: {ref!r}")
+        base_path = Path(self.base_dir)
+        resolved = _resolve_contained_path(base_path, base_path / p)
+        return resolved if resolved.is_file() else None
 
     def exaggeration_for(self, mood: str = "explainer") -> float:
         info = self.moods.get(mood) or {}
@@ -179,18 +210,18 @@ def analyze_voice_clips(
     sample_rate: int = 24000,
 ) -> VoiceProfile:
     """Clean, normalize, and extract F0 pitch, WPM, and pause cadence for a speaker's mood clips."""
+    speaker_id = _validate_identifier(speaker_id, "speaker_id")
     _reject_uri_scheme(str(out_dir), label="out_dir")
     out_path = Path(out_dir).resolve()
+    profile_json = _resolve_contained_path(out_path, out_path / f"{speaker_id}_voice_profile.json")
     default_exagg = {"explainer": 0.55, "laugh_roast": 0.85, "equation_calm": 0.35, "hype_story": 0.75}
     moods: Dict[str, Dict[str, Any]] = {}
 
     prepared: List[Tuple[str, Path, Path, List[str]]] = []
     for mood, src_clip in mood_clips.items():
-        _validate_mood_key(mood)
+        valid_mood = _validate_mood_key(mood)
         src = validate_local_input_path(src_clip, label=f"mood_clips[{mood!r}]")
-        clean_wav = (out_path / f"{mood}_24k.wav").resolve()
-        if clean_wav.parent != out_path:
-            raise ValueError(f"Invalid mood key {mood!r}: output path escapes out_dir")
+        clean_wav = _resolve_contained_path(out_path, out_path / f"{valid_mood}_24k.wav")
         cmd, clean_wav = build_ffmpeg_command(
             inputs=[([], src)],
             output_args=[
@@ -200,7 +231,7 @@ def analyze_voice_clips(
             output_path=clean_wav,
             allow_pipe=False,
         )
-        prepared.append((mood, src, clean_wav, cmd))
+        prepared.append((valid_mood, src, clean_wav, cmd))
 
     out_path.mkdir(parents=True, exist_ok=True)
     for mood, src, clean_wav, cmd in prepared:
@@ -230,7 +261,7 @@ def analyze_voice_clips(
         }
 
     prof = VoiceProfile(speaker_id=speaker_id, sample_rate=sample_rate, moods=moods, base_dir=str(out_path))
-    prof.save(out_path / f"{speaker_id}_voice_profile.json")
+    prof.save(profile_json)
     return prof
 
 
@@ -420,8 +451,11 @@ class ChatterboxService(VoiceService):
 
 def load_builtin_voice_profile(name: str = "rex") -> VoiceProfile:
     """Load a voice profile bundled inside the InkFlow package (default: ``'rex'``)."""
-    voice_dir = Path(__file__).resolve().parent / "assets" / "voices" / name.strip().lower()
-    profile_json = voice_dir / f"{name.strip().lower()}_voice_profile.json"
+    normalized = name.strip().lower() if isinstance(name, str) else name
+    voice_name = _validate_identifier(normalized, "voice profile name")
+    voices_root = Path(__file__).resolve().parent / "assets" / "voices"
+    voice_dir = _resolve_contained_path(voices_root, voices_root / voice_name)
+    profile_json = _resolve_contained_path(voices_root, voice_dir / f"{voice_name}_voice_profile.json")
     if not profile_json.exists():
         raise FileNotFoundError(f"Built-in voice profile {name!r} not found at {profile_json}")
     return VoiceProfile.load(profile_json)

@@ -247,6 +247,10 @@ class WebpageCanvas:
             )
             return rects
         r = tuple(float(v) for v in phrase_or_rect)
+        if len(r) != 4 or any(not math.isfinite(v) or abs(v) > 1e6 for v in r):
+            raise ValueError(
+                f"Target rect must contain 4 finite coordinates within [-1e6, 1e6], got {phrase_or_rect!r}"
+            )
         self._last_target = (r[0], r[1], r[2], r[3])
         return [self._last_target]
 

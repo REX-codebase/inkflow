@@ -79,7 +79,8 @@ def _cmd_webpage_or_roast(args: argparse.Namespace) -> int:
     cls = RoastCanvas if args.command == "roast" else WebpageCanvas
     src = args.source
     sfx_opt = args.sfx if hasattr(args, "sfx") else ("auto" if args.command == "roast" else False)
-    if src.startswith(("http://", "https://")):
+    src_lower = src.strip().lower()
+    if "://" in src_lower or src_lower.startswith(("http:", "https:", "file:", "data:", "javascript:")):
         canvas = cls.from_url(src, aspect=args.aspect, sfx=sfx_opt)
     elif src.lower().endswith(".pdf"):
         canvas = cls.from_pdf(src, aspect=args.aspect, sfx=sfx_opt)
