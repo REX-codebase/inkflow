@@ -151,6 +151,9 @@ class WebpageCanvas:
             self.margin_w = float(self.width - self.stage_w - 72)
             self._pad_bg = None
             self._pad_mask = None
+            self._pad_solid_row = 0
+            self._pad_jagged_mask: Optional[np.ndarray] = None
+            self._pad_mask_ref: Optional[np.ndarray] = None
         else:
             # 9:16 Reels / Shorts / TikTok vertical mode (1080x1920)
             self.width = 1080
@@ -191,6 +194,10 @@ class WebpageCanvas:
             self._pad_bg, self._pad_mask = build_torn_paper_pad_9x16(
                 width=self.width, pad_h=self.pad_h, ruled=ruled_margin, seed=seed
             )
+            self._pad_solid_row = 0
+            self._pad_jagged_mask = None
+            self._pad_mask_ref = None
+            self._precompute_pad_mask()
 
         self.total_h = int(self.stage_buf.shape[0])
         self._margin_cursor_y = 92.0  # Collision-free MarginNoteRouter tracker for 16:9
@@ -930,6 +937,43 @@ class WebpageCanvas:
             "sfx_track": sfx_track,
         }
 
+    def _precompute_pad_mask(self) -> None:
+        """Precompute 9:16 torn-paper mask split row and jagged-band boolean mask."""
+        if self._pad_mask is None:
+            self._pad_solid_row = 0
+            self._pad_jagged_mask = None
+            self._pad_mask_ref = None
+            return
+        mask_bool = self._pad_mask > 127
+        row_all_solid = np.all(mask_bool, axis=1)
+        non_solid = np.flatnonzero(~row_all_solid)
+        solid_row = 0 if non_solid.size == 0 else int(non_solid[-1]) + 1
+        self._pad_solid_row = solid_row
+        self._pad_jagged_mask = np.ascontiguousarray(mask_bool[:solid_row]) if solid_row > 0 else None
+        self._pad_mask_ref = self._pad_mask
+
+    def _composite_9x16(
+        self,
+        out_frame: np.ndarray,
+        doc_frame: np.ndarray,
+        active_pad: np.ndarray,
+    ) -> np.ndarray:
+        """Composite top scrolling document viewport and bottom torn-paper pad into ``out_frame``."""
+        assert self._pad_mask is not None
+        if self._pad_mask is not self._pad_mask_ref:
+            self._precompute_pad_mask()
+        out_frame[: self.view_doc_h, :, :] = doc_frame
+        pad_top = self.height - self.pad_h
+        solid_row = self._pad_solid_row
+        if solid_row > 0:
+            jagged_roi = out_frame[pad_top : pad_top + solid_row, :, :]
+            jagged_mask = self._pad_jagged_mask
+            assert jagged_mask is not None
+            jagged_roi[jagged_mask] = active_pad[:solid_row][jagged_mask]
+        if solid_row < self.pad_h:
+            out_frame[pad_top + solid_row : self.height, :, :] = active_pad[solid_row : self.pad_h]
+        return out_frame
+
     def iter_frames(self, fps: int = 30, hold_end_s: float = 0.9, speed: float = 1.0) -> Iterator[np.ndarray]:
         """Yield ``(height, width, 4)`` uint8 BGRA frames with target tracking, zoom, and screen shake."""
         if speed <= 0.0:
@@ -959,6 +1003,14 @@ class WebpageCanvas:
                 )
                 pad_scenes.append((start_t, sc_p))
 
+        composite_buf = (
+            np.zeros((self.height, self.width, 4), dtype=np.uint8)
+            if self.aspect == "9:16"
+            else None
+        )
+        pad_idx = -1
+        n_pads = len(pad_scenes)
+
         last_frame: Optional[np.ndarray] = None
         for i in range(n_draw):
             norm_t = i / (n_draw - 1)
@@ -970,18 +1022,15 @@ class WebpageCanvas:
                 frame = np.ascontiguousarray(doc_frame)
             else:
                 # Composite top scrolling browser + bottom torn-paper Roast Pad
-                frame = np.empty((self.height, self.width, 4), dtype=np.uint8)
-                frame[: self.view_doc_h, :, :] = doc_frame
-                # Pick active pad scene
-                active_pad = self._pad_bg
-                for st_t, sc_p in pad_scenes:
-                    if t_sec >= st_t:
-                        active_pad, _ = sc_p.render_frame(norm_t)
-                assert active_pad is not None and self._pad_mask is not None
-                pad_top = self.height - self.pad_h
-                roi = frame[pad_top : self.height, :, :]
-                mask_bool = self._pad_mask > 127
-                roi[mask_bool] = active_pad[mask_bool]
+                assert composite_buf is not None
+                while pad_idx + 1 < n_pads and t_sec >= pad_scenes[pad_idx + 1][0]:
+                    pad_idx += 1
+                if pad_idx >= 0:
+                    active_pad, _ = pad_scenes[pad_idx][1].render_frame(norm_t)
+                else:
+                    active_pad = self._pad_bg
+                assert active_pad is not None
+                frame = self._composite_9x16(composite_buf, doc_frame, active_pad)
 
             z, fx, fy = tl["zoom_at"](t_sec)
             sdx, sdy = tl["shake_at"](t_sec)
@@ -990,8 +1039,11 @@ class WebpageCanvas:
             yield frame
 
         assert last_frame is not None
-        for _ in range(n_hold):
-            yield last_frame
+        if n_hold > 0:
+            if composite_buf is not None and last_frame is composite_buf:
+                last_frame = last_frame.copy()
+            for _ in range(n_hold):
+                yield last_frame
 
     def render_png(self, out_path: Union[str, Path], norm_t: float = 1.0) -> Path:
         """Render a single keyframe at ``norm_t`` in [0, 1] directly to PNG."""
@@ -1014,8 +1066,7 @@ class WebpageCanvas:
         if self.aspect == "16:9":
             frame = np.ascontiguousarray(doc_frame)
         else:
-            frame = np.empty((self.height, self.width, 4), dtype=np.uint8)
-            frame[: self.view_doc_h, :, :] = doc_frame
+            frame = np.zeros((self.height, self.width, 4), dtype=np.uint8)
             active_pad = self._pad_bg
             if self._pad_bg is not None and tl["abs_pad_groups"]:
                 chosen = tl["abs_pad_groups"][0][1]
@@ -1025,10 +1076,8 @@ class WebpageCanvas:
                 sched_p = [(k, p, t0 / total_dur, t1 / total_dur) for k, p, t0, t1 in chosen]
                 sc_p = IncrementalWhiteboardScene(self._pad_bg, sched_p, W=self.width, H=self.pad_h, backend=self.backend)
                 active_pad, _ = sc_p.render_frame(norm_t)
-            assert active_pad is not None and self._pad_mask is not None
-            pad_top = self.height - self.pad_h
-            roi = frame[pad_top : self.height, :, :]
-            roi[self._pad_mask > 127] = active_pad[self._pad_mask > 127]
+            assert active_pad is not None
+            frame = self._composite_9x16(frame, doc_frame, active_pad)
 
         z, fx, fy = tl["zoom_at"](t_sec)
         frame = _apply_zoom_and_shake(frame, z, fx, fy, 0.0, 0.0)
@@ -1113,6 +1162,47 @@ class WebpageCanvas:
                 raise RuntimeError(f"ffmpeg exited with code {rc}: {stderr}")
         return out
 
+    def _render_keyframe_bgra(self, norm_t: float = 1.0) -> np.ndarray:
+        """Render a single composed BGRA keyframe at ``norm_t`` in [0, 1]."""
+        tl = self._compile_timeline()
+        total_dur = tl["total_dur"]
+        norm_t = max(0.0, min(1.0, float(norm_t)))
+        t_sec = norm_t * total_dur
+        oy = tl["cam_y_at"](t_sec)
+
+        doc_scene = IncrementalWhiteboardScene(
+            self.stage_buf,
+            tl["sched_doc"],
+            W=self.stage_buf.shape[1],
+            H=self.total_h,
+            viewport_h=self.view_doc_h if self.total_h > self.view_doc_h else None,
+            backend=self.backend,
+        )
+        doc_frame, _ = doc_scene.render_frame(norm_t, offset_y=oy)
+        if self.aspect == "16:9":
+            frame = np.ascontiguousarray(doc_frame)
+        else:
+            frame = np.empty((self.height, self.width, 4), dtype=np.uint8)
+            frame[: self.view_doc_h, :, :] = doc_frame
+            active_pad = self._pad_bg
+            if self._pad_bg is not None and tl["abs_pad_groups"]:
+                chosen = tl["abs_pad_groups"][0][1]
+                for st_t, grp in tl["abs_pad_groups"]:
+                    if t_sec >= st_t:
+                        chosen = grp
+                sched_p = [(k, p, t0 / total_dur, t1 / total_dur) for k, p, t0, t1 in chosen]
+                sc_p = IncrementalWhiteboardScene(
+                    self._pad_bg, sched_p, W=self.width, H=self.pad_h, backend=self.backend
+                )
+                active_pad, _ = sc_p.render_frame(norm_t)
+            assert active_pad is not None and self._pad_mask is not None
+            pad_top = self.height - self.pad_h
+            roi = frame[pad_top : self.height, :, :]
+            roi[self._pad_mask > 127] = active_pad[self._pad_mask > 127]
+
+        z, fx, fy = tl["zoom_at"](t_sec)
+        return _apply_zoom_and_shake(frame, z, fx, fy, 0.0, 0.0)
+
     def render_gif(
         self,
         out_path: Union[str, Path],
@@ -1122,15 +1212,25 @@ class WebpageCanvas:
         colors: int = 128,
     ) -> Path:
         """Render the animated roast/annotation sequence to an optimized looping GIF."""
-        from PIL import Image
+        from ._gif import StreamingGifWriter, bgra_to_pil_rgb
+
+        if speed <= 0.0:
+            raise ValueError(f"speed must be > 0, got {speed}")
 
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        frame_ms = int(round(1000 / fps))
-        pil_frames = [Image.fromarray(f[:, :, [2, 1, 0]], mode="RGB") for f in self.iter_frames(fps=fps, hold_end_s=hold_end_s, speed=speed)]
-        palette_img = pil_frames[-1].quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
-        quantized = [f.quantize(palette=palette_img, dither=Image.Dither.NONE) for f in pil_frames]
-        quantized[0].save(str(out), save_all=True, append_images=quantized[1:], duration=frame_ms, loop=0, optimize=True)
+        frame_ms = 1000.0 / fps
+
+        # Sample final keyframe at norm_t=1.0 for the shared MEDIANCUT palette
+        ref_rgb = bgra_to_pil_rgb(self._render_keyframe_bgra(1.0))
+
+        with StreamingGifWriter(out, ref_rgb, colors=colors, loop=0) as writer:
+            del ref_rgb
+            for bgra in self.iter_frames(fps=fps, hold_end_s=0.0, speed=speed):
+                writer.add_bgra_frame(bgra, duration_ms=frame_ms)
+            if hold_end_s > 0.0:
+                writer.extend_last_frame(hold_end_s * 1000.0)
+
         return out
 
     def apply_script(self, beats: Sequence[Dict[str, Any]]) -> "WebpageCanvas":

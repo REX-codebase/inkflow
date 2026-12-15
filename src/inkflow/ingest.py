@@ -10,7 +10,7 @@ import socket
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urljoin, urlsplit
 
 import cv2
@@ -58,8 +58,11 @@ class TextSpan:
 Rect = Tuple[float, float, float, float]
 
 
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
 def _norm_tok(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", s.lower())
+    return _NON_ALNUM_RE.sub("", s.lower())
 
 
 def _merge_line_rects(spans: Sequence[TextSpan]) -> List[Rect]:
@@ -93,13 +96,49 @@ class TextSpanIndex:
 
     def __init__(self, spans: Sequence[TextSpan]) -> None:
         self.spans: List[TextSpan] = list(spans)
-        self._norm = [_norm_tok(s.text) for s in self.spans]
+        self._norm: List[str] = [_norm_tok(s.text) for s in self.spans]
+        tok_pos: Dict[str, List[int]] = {}
+        trigram_pos: Dict[str, List[int]] = {}
+        len_prefix: List[int] = [0] * (len(self._norm) + 1)
+        running_len = 0
+        for idx, tok in enumerate(self._norm):
+            tok_len = len(tok)
+            running_len += tok_len
+            len_prefix[idx + 1] = running_len
+            if not tok:
+                continue
+            plist = tok_pos.get(tok)
+            if plist is None:
+                tok_pos[tok] = [idx]
+            else:
+                plist.append(idx)
+            if tok_len >= 3:
+                seen_grams = set()
+                for j in range(tok_len - 2):
+                    gram = tok[j : j + 3]
+                    if gram in seen_grams:
+                        continue
+                    seen_grams.add(gram)
+                    glist = trigram_pos.get(gram)
+                    if glist is None:
+                        trigram_pos[gram] = [idx]
+                    else:
+                        glist.append(idx)
+        self._tok_pos: Dict[str, List[int]] = tok_pos
+        self._trigram_pos: Dict[str, List[int]] = trigram_pos
+        self._len_prefix: List[int] = len_prefix
 
     def offset(self, dx: float = 0.0, dy: float = 0.0) -> "TextSpanIndex":
-        return TextSpanIndex([
+        inst = TextSpanIndex.__new__(TextSpanIndex)
+        inst.spans = [
             TextSpan(s.text, s.x0 + dx, s.y0 + dy, s.x1 + dx, s.y1 + dy)
             for s in self.spans
-        ])
+        ]
+        inst._norm = self._norm
+        inst._tok_pos = self._tok_pos
+        inst._trigram_pos = self._trigram_pos
+        inst._len_prefix = self._len_prefix
+        return inst
 
     def find_phrase(self, phrase: str, occurrence: int = 1, min_fuzzy: float = 0.72) -> List[Rect]:
         """Return per-line ``[(x0, y0, x1, y1), ...]`` rects matching ``phrase``.
@@ -107,50 +146,170 @@ class TextSpanIndex:
         Automatically splits multi-line wrapped phrases into separate line rectangles.
         Raises ``KeyError`` if no match is found.
         """
-        q_tokens = [_norm_tok(tok) for tok in phrase.split() if _norm_tok(tok)]
+        q_tokens = [nt for tok in phrase.split() if (nt := _norm_tok(tok))]
         if not q_tokens:
             raise ValueError("phrase must contain at least one alphanumeric character")
 
         n = len(self._norm)
         m = len(q_tokens)
+        target_count = max(1, int(occurrence))
         matches: List[Tuple[int, int]] = []
 
-        # 1. Exact token-sequence match
-        for i in range(0, max(0, n - m + 1)):
-            ok = True
-            for k in range(m):
-                if self._norm[i + k] != q_tokens[k]:
-                    ok = False
+        # 1. Exact token-sequence match anchored on the rarest query token
+        if n >= m:
+            anchor_offset = -1
+            anchor_postings: Optional[List[int]] = None
+            for k, tok in enumerate(q_tokens):
+                postings = self._tok_pos.get(tok)
+                if not postings:
+                    anchor_postings = None
                     break
-            if ok:
-                matches.append((i, i + m))
+                if anchor_postings is None or len(postings) < len(anchor_postings):
+                    anchor_postings = postings
+                    anchor_offset = k
+            if anchor_postings is not None:
+                norm = self._norm
+                max_start = n - m
+                if m == 1:
+                    for pos in anchor_postings:
+                        matches.append((pos, pos + 1))
+                        if len(matches) >= target_count:
+                            break
+                else:
+                    for pos in anchor_postings:
+                        start = pos - anchor_offset
+                        if start < 0 or start > max_start:
+                            continue
+                        ok = True
+                        for k in range(m):
+                            if norm[start + k] != q_tokens[k]:
+                                ok = False
+                                break
+                        if ok:
+                            matches.append((start, start + m))
+                            if len(matches) >= target_count:
+                                break
 
         # 2. Substring match on single-token or joined multi-token windows
         if not matches:
             q_joined = "".join(q_tokens)
-            for i in range(n):
-                if q_joined in self._norm[i]:
+            q_joined_len = len(q_joined)
+            norm = self._norm
+            for i, tok in enumerate(norm):
+                if len(tok) >= q_joined_len and q_joined in tok:
                     matches.append((i, i + 1))
-            if not matches and m > 1:
-                for i in range(0, max(0, n - m + 1)):
-                    win = "".join(self._norm[i : i + m])
+                    if len(matches) >= target_count:
+                        break
+            if not matches and m > 1 and n >= m:
+                prefix = self._len_prefix
+                for i in range(0, n - m + 1):
+                    if prefix[i + m] - prefix[i] < q_joined_len:
+                        continue
+                    win = "".join(norm[i : i + m])
                     if q_joined in win:
                         matches.append((i, i + m))
+                        if len(matches) >= target_count:
+                            break
 
-        # 3. Fuzzy SequenceMatcher fallback
-        if not matches and n >= 1:
+        # 3. Pruned fuzzy SequenceMatcher fallback
+        if not matches and n >= 1 and min_fuzzy <= 1.0:
             q_str = " ".join(q_tokens)
-            best_score = 0.0
-            best_rng: Optional[Tuple[int, int]] = None
+            q_len = len(q_str)
+            norm = self._norm
+            prefix = self._len_prefix
             win_lo = max(1, m - 1)
             win_hi = min(n, m + 2)
-            for wlen in range(win_lo, win_hi + 1):
-                for i in range(0, n - wlen + 1):
-                    cand = " ".join(self._norm[i : i + wlen])
-                    score = difflib.SequenceMatcher(None, q_str, cand).ratio()
-                    if score > best_score:
+            matcher = difflib.SequenceMatcher(None, "", q_str)
+
+            best_score = 0.0
+            best_rng: Optional[Tuple[int, int]] = None
+
+            def _len_bounds(threshold: float) -> Tuple[int, int]:
+                if threshold <= 0.0:
+                    return 0, 1 << 60
+                if threshold >= 1.0:
+                    return q_len, q_len
+                lo = math.ceil((q_len * threshold) / (2.0 - threshold) - 1e-12)
+                hi = math.floor((q_len * (2.0 - threshold)) / threshold + 1e-12)
+                return lo, hi
+
+            min_cand_len, max_cand_len = _len_bounds(min_fuzzy)
+
+            def _eval_window(start: int, wlen: int) -> None:
+                nonlocal best_score, best_rng, min_cand_len, max_cand_len
+                cand_len = prefix[start + wlen] - prefix[start] + wlen - 1
+                if cand_len < min_cand_len or cand_len > max_cand_len:
+                    return
+                cand = " ".join(norm[start : start + wlen])
+                matcher.set_seq1(cand)
+                if best_rng is None:
+                    if matcher.quick_ratio() < min_fuzzy:
+                        return
+                else:
+                    if matcher.quick_ratio() <= best_score:
+                        return
+                score = matcher.ratio()
+                if best_rng is None:
+                    if score >= min_fuzzy:
                         best_score = score
-                        best_rng = (i, i + wlen)
+                        best_rng = (start, start + wlen)
+                        min_cand_len, max_cand_len = _len_bounds(best_score)
+                elif score > best_score:
+                    best_score = score
+                    best_rng = (start, start + wlen)
+                    min_cand_len, max_cand_len = _len_bounds(best_score)
+
+            # Collect candidate start positions from exact token and 3-gram postings
+            pos_hits: Dict[int, int] = {}
+            has_trigrams = False
+            tok_pos = self._tok_pos
+            trigram_pos = self._trigram_pos
+            for tok in q_tokens:
+                exact_posts = tok_pos.get(tok)
+                if exact_posts:
+                    for p in exact_posts:
+                        pos_hits[p] = pos_hits.get(p, 0) + 3
+                if len(tok) >= 3:
+                    has_trigrams = True
+                    seen_grams = set()
+                    for j in range(len(tok) - 2):
+                        gram = tok[j : j + 3]
+                        if gram in seen_grams:
+                            continue
+                        seen_grams.add(gram)
+                        gram_posts = trigram_pos.get(gram)
+                        if gram_posts:
+                            for p in gram_posts:
+                                pos_hits[p] = pos_hits.get(p, 0) + 1
+
+            start_hits: Dict[int, int] = {}
+            if pos_hits:
+                max_valid_start = n - win_lo
+                for p, weight in pos_hits.items():
+                    s_lo = p - win_hi + 1
+                    if s_lo < 0:
+                        s_lo = 0
+                    s_hi = p if p <= max_valid_start else max_valid_start
+                    for s in range(s_lo, s_hi + 1):
+                        start_hits[s] = start_hits.get(s, 0) + weight
+
+                ranked_starts = sorted(start_hits, key=lambda s: (-start_hits[s], s))
+                for start in ranked_starts:
+                    max_w = n - start
+                    if max_w > win_hi:
+                        max_w = win_hi
+                    for wlen in range(win_lo, max_w + 1):
+                        _eval_window(start, wlen)
+
+            # Fallback to a length- and quick_ratio-pruned scan if query has no 3-grams
+            # or indexed candidates yielded no match above min_fuzzy.
+            if best_rng is None or not has_trigrams:
+                for wlen in range(win_lo, win_hi + 1):
+                    for start in range(0, n - wlen + 1):
+                        if start in start_hits:
+                            continue
+                        _eval_window(start, wlen)
+
             if best_rng is not None and best_score >= min_fuzzy:
                 matches.append(best_rng)
 

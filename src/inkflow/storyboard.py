@@ -346,26 +346,29 @@ class Storyboard:
         colors: int = 128,
     ) -> Path:
         """Render all scenes and transitions into an optimized looping GIF."""
-        from PIL import Image
+        from ._gif import StreamingGifWriter, bgra_to_pil_rgb
 
         eff_fps = int(fps or min(self.fps, 20))
+        W, H, compiled = self._compile_entries()
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        frame_ms = int(round(1000 / eff_fps))
-        pil_frames = []
-        for bgra in self.iter_frames(fps=eff_fps):
-            rgb = bgra[:, :, [2, 1, 0]]
-            pil_frames.append(Image.fromarray(rgb, mode="RGB"))
-        if not pil_frames:
-            raise ValueError("Storyboard produced zero frames")
-        palette_img = pil_frames[-1].quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
-        quantized = [f.quantize(palette=palette_img, dither=Image.Dither.NONE) for f in pil_frames]
-        quantized[0].save(
-            str(out),
-            save_all=True,
-            append_images=quantized[1:],
-            duration=frame_ms,
-            loop=0,
-            optimize=True,
-        )
+        frame_ms = 1000.0 / eff_fps
+
+        # Sample final compiled scene at t=1.0 for the shared MEDIANCUT palette
+        last_sc, _, _, last_oy_fn, _, _ = compiled[-1]
+        last_sc.reset()
+        end_oy = last_oy_fn(1.0) if last_oy_fn is not None else 0.0
+        raw_ref, _ = last_sc.render_frame(1.0, offset_y=end_oy)
+        ref_rgb = bgra_to_pil_rgb(_fit_frame(raw_ref, W, H))
+        last_sc.reset()
+
+        with StreamingGifWriter(out, ref_rgb, colors=colors, loop=0) as writer:
+            del ref_rgb
+            for bgra in self.iter_frames(fps=eff_fps):
+                writer.add_bgra_frame(bgra, duration_ms=frame_ms)
+            if writer.input_frames == 0:
+                writer._abort()
+                out.unlink(missing_ok=True)
+                raise ValueError("Storyboard produced zero frames")
+
         return out
