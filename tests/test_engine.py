@@ -889,6 +889,194 @@ class TestInkFlowEngine(unittest.TestCase):
             self.assertIn("nesting depth", stderr_buf.getvalue().lower())
             self.assertFalse(os.path.exists(out_path))
 
+    def test_native_sub_primitive_baking_and_sparse_tile_pixel_identity(self):
+        import math
+        from inkflow import (
+            CRIMSON,
+            HL_YELLOW,
+            INK,
+            ROYAL,
+            TEAL,
+            NativeWhiteboardScene,
+            create_notebook_paper_native,
+            native_available,
+        )
+
+        if not native_available():
+            self.skipTest("Native C11 backend not available")
+
+        W, H = 640, 360
+        paper = create_notebook_paper_native(W, H, ruled=True, seed=19)
+
+        # Multi-stroke batch with overlapping curved strokes + 2-point & multi-segment diagonals
+        stroke_batch = [
+            {"pts": [(30.0, 30.0), (610.0, 330.0)], "color": CRIMSON, "width": 3.4},
+            {"pts": [(600.0, 40.0), (40.0, 320.0)], "color": ROYAL, "width": 3.2},
+            {
+                "pts": [(50.0 + k * 22.0, 90.0 + math.sin(k * 0.8) * 45.0) for k in range(24)],
+                "color": INK,
+                "width": 2.8,
+            },
+        ]
+        for i in range(12):
+            x0 = 80.0 + (i % 4) * 120.0
+            y0 = 110.0 + (i // 4) * 70.0
+            pts = [(x0 + k * 14.0, y0 + math.cos(k * 0.7 + i) * 24.0) for k in range(9)]
+            stroke_batch.append({"pts": pts, "color": TEAL if i % 2 else INK, "width": 2.6})
+
+        # Multi-polygon batch exercising all three blend modes with overlapping regions
+        poly_batch = []
+        modes = ("alpha_over", "multiply", "paper_copy")
+        for i in range(9):
+            cx = 160.0 + (i % 3) * 140.0
+            cy = 110.0 + (i // 3) * 75.0
+            pts = [
+                (cx - 85.0, cy - 45.0),
+                (cx + 85.0, cy - 35.0),
+                (cx + 70.0, cy + 50.0),
+                (cx - 75.0, cy + 40.0),
+            ]
+            poly_batch.append({
+                "pts": pts,
+                "mode": modes[i % 3],
+                "color": CRIMSON if i % 2 else TEAL,
+                "alpha": 0.45,
+            })
+
+        items = schedule_sequential([
+            ("strokes", stroke_batch, 2.0),
+            ("poly", poly_batch, 2.0),
+            ("hl", (80.0, 180.0, 440.0, 34.0, HL_YELLOW, 5), 0.5),
+        ])
+
+        sc_inc = NativeWhiteboardScene(paper, items, W=W, H=H)
+        sampled_ts = [i / 40.0 for i in range(41)]
+        fresh_refs = {}
+
+        # Forward frame-by-frame render must match a fresh single-frame render bit-for-bit
+        for t in sampled_ts:
+            frame_inc, draw_inc = sc_inc.render_frame(t)
+            sc_fresh = NativeWhiteboardScene(paper, items, W=W, H=H)
+            frame_ref, draw_ref = sc_fresh.render_frame(t)
+            fresh_refs[t] = (frame_ref.copy(), draw_ref)
+            self.assertEqual(draw_inc, draw_ref, f"is_drawing mismatch at norm_t={t}")
+            self.assertTrue(
+                np.array_equal(frame_inc, frame_ref),
+                f"Incremental frame differed from fresh render at norm_t={t}",
+            )
+
+        # Backwards seek and replay must remain bit-for-bit identical (zero double-blending)
+        for t in (0.65, 0.25, 0.90, 0.15, 0.50, 1.0):
+            frame_seek, draw_seek = sc_inc.render_frame(t)
+            ref_frame, ref_draw = fresh_refs[t]
+            self.assertEqual(draw_seek, ref_draw, f"Backwards seek is_drawing mismatch at norm_t={t}")
+            self.assertTrue(
+                np.array_equal(frame_seek, ref_frame),
+                f"Backwards seek frame mismatch at norm_t={t}",
+            )
+
+        # Direct baked_up_to mutation must reset _active_sub_baked cleanly
+        sc_inc.reset()
+        sc_inc.render_frame(0.25)
+        self.assertGreater(sc_inc._active_sub_baked, 0)
+        sc_inc.baked_up_to = 0
+        self.assertEqual(sc_inc._active_sub_baked, 0)
+
+    def test_native_sub_primitive_baking_and_diagonal_tile_performance(self):
+        import math
+        import time
+        from inkflow import (
+            CRIMSON,
+            INK,
+            ROYAL,
+            TEAL,
+            NativeWhiteboardScene,
+            create_notebook_paper_native,
+            native_available,
+        )
+
+        if not native_available():
+            self.skipTest("Native C11 backend not available")
+
+        W, H = 1920, 1080
+        paper = create_notebook_paper_native(W, H, ruled=True, seed=42)
+        n_frames = 60
+
+        def measure_mean_ms(scene: NativeWhiteboardScene) -> float:
+            scene.reset()
+            scene.render_frame(0.5)
+            scene.reset()
+            t0 = time.perf_counter()
+            for i in range(n_frames):
+                scene.render_frame(i / (n_frames - 1))
+            return ((time.perf_counter() - t0) * 1000.0) / n_frames
+
+        # 1. 200-stroke batch vs 200 individual stroke items
+        strokes_200 = []
+        for i in range(200):
+            x0 = 120.0 + (i % 20) * 84.0
+            y0 = 140.0 + (i // 20) * 84.0
+            pts = [(x0 + k * 6.0, y0 + math.sin(k * 0.6 + i) * 18.0) for k in range(12)]
+            strokes_200.append({"pts": pts, "color": INK if i % 2 == 0 else ROYAL, "width": 2.6})
+
+        sc_s_batch = NativeWhiteboardScene(paper, schedule_sequential([("strokes", strokes_200, 1.0)]), W=W, H=H)
+        sc_s_indiv = NativeWhiteboardScene(
+            paper, schedule_sequential([("strokes", [s], 1.0) for s in strokes_200], gap=0.0), W=W, H=H
+        )
+        ms_s_batch = measure_mean_ms(sc_s_batch)
+        ms_s_indiv = measure_mean_ms(sc_s_indiv)
+        self.assertLessEqual(
+            ms_s_batch,
+            ms_s_indiv * 1.5,
+            f"200-stroke batch ({ms_s_batch:.3f} ms/f) exceeded 1.5x of per-stroke ({ms_s_indiv:.3f} ms/f)",
+        )
+
+        # 2. 20-polygon batch vs 20 individual polygon items
+        polys_20 = []
+        modes = ("paper_copy", "multiply", "alpha_over")
+        for i in range(20):
+            cx = 220.0 + (i % 5) * 350.0
+            cy = 200.0 + (i // 5) * 210.0
+            pts = [(cx - 120, cy - 70), (cx + 120, cy - 50), (cx + 100, cy + 70), (cx - 110, cy + 60)]
+            polys_20.append({"pts": pts, "mode": modes[i % 3], "color": TEAL if i % 2 == 0 else CRIMSON, "alpha": 0.45})
+
+        sc_p_batch = NativeWhiteboardScene(paper, schedule_sequential([("poly", polys_20, 1.0)]), W=W, H=H)
+        sc_p_indiv = NativeWhiteboardScene(
+            paper, schedule_sequential([("poly", p, 1.0) for p in polys_20], gap=0.0), W=W, H=H
+        )
+        ms_p_batch = measure_mean_ms(sc_p_batch)
+        ms_p_indiv = measure_mean_ms(sc_p_indiv)
+        self.assertLessEqual(
+            ms_p_batch,
+            ms_p_indiv * 1.5,
+            f"20-polygon batch ({ms_p_batch:.3f} ms/f) exceeded 1.5x of per-polygon ({ms_p_indiv:.3f} ms/f)",
+        )
+
+        # 3. 20 long diagonal strokes vs 20 equal-length horizontal strokes
+        diag_strokes = []
+        horiz_strokes = []
+        length = math.hypot(1400.0, 760.0)
+        for i in range(20):
+            dy_off = i * 6.0
+            dpts = [(160.0 + (1400.0 * k / 24.0), 120.0 + dy_off + (760.0 * k / 24.0)) for k in range(25)]
+            diag_strokes.append({"pts": dpts, "color": CRIMSON, "width": 3.0})
+            hpts = [(160.0 + (length * k / 24.0), 160.0 + i * 38.0) for k in range(25)]
+            horiz_strokes.append({"pts": hpts, "color": CRIMSON, "width": 3.0})
+
+        sc_diag = NativeWhiteboardScene(
+            paper, schedule_sequential([("strokes", [s], 1.0) for s in diag_strokes], gap=0.0), W=W, H=H
+        )
+        sc_horiz = NativeWhiteboardScene(
+            paper, schedule_sequential([("strokes", [s], 1.0) for s in horiz_strokes], gap=0.0), W=W, H=H
+        )
+        ms_diag = measure_mean_ms(sc_diag)
+        ms_horiz = measure_mean_ms(sc_horiz)
+        self.assertLessEqual(
+            ms_diag,
+            ms_horiz * 1.5,
+            f"20 diagonal strokes ({ms_diag:.3f} ms/f) exceeded 1.5x of horizontal ({ms_horiz:.3f} ms/f)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -246,14 +246,75 @@ INKFLOW_API int32_t inkflow_tile_restore(
 }
 
 /* ============================================================================
- * 3. ANALYTIC TAPERED CAPSULE SDF RASTERIZER WITH MAX-COVERAGE UNION
+ * 3. ANALYTIC TAPERED CAPSULE SDF RASTERIZER WITH SPARSE 64x64 TILED COVERAGE
  * ========================================================================== */
-static void raster_capsule_to_cov(
-    uint8_t *cov_buf,
-    int32_t bx0,
-    int32_t by0,
-    int32_t bw,
-    int32_t bh,
+#define TILE_PIXELS (TILE_SIZE * TILE_SIZE)
+
+typedef struct {
+    int32_t  *tile_slot;
+    int32_t   slot_cap;
+    int32_t  *active_tiles;
+    uint64_t *tile_row_mask;
+    uint8_t  *tile_blocks;
+    int32_t   block_cap;
+} SparseTilePool;
+
+#if defined(_MSC_VER)
+static __declspec(thread) SparseTilePool g_tile_pool = { NULL, 0, NULL, NULL, NULL, 0 };
+#else
+static _Thread_local SparseTilePool g_tile_pool = { NULL, 0, NULL, NULL, NULL, 0 };
+#endif
+
+static int32_t sparse_pool_ensure_slots(SparseTilePool *pool, int32_t num_tiles) {
+    if (num_tiles <= pool->slot_cap) return 1;
+    int32_t new_cap = (pool->slot_cap > 0) ? pool->slot_cap : 1024;
+    while (new_cap < num_tiles) {
+        if (new_cap > INT32_MAX / 2) {
+            new_cap = num_tiles;
+            break;
+        }
+        new_cap *= 2;
+    }
+    int32_t *new_slots = (int32_t *)realloc(pool->tile_slot, (size_t)new_cap * sizeof(int32_t));
+    if (!new_slots) return 0;
+    for (int32_t i = pool->slot_cap; i < new_cap; ++i) {
+        new_slots[i] = -1;
+    }
+    pool->tile_slot = new_slots;
+    pool->slot_cap = new_cap;
+    return 1;
+}
+
+static int32_t sparse_pool_ensure_blocks(SparseTilePool *pool, int32_t needed) {
+    if (needed <= pool->block_cap) return 1;
+    int32_t new_cap = (pool->block_cap > 0) ? pool->block_cap : 64;
+    while (new_cap < needed) {
+        if (new_cap > INT32_MAX / 2) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2;
+    }
+    if ((size_t)new_cap > SIZE_MAX / (size_t)TILE_PIXELS) return 0;
+    int32_t *new_active = (int32_t *)realloc(pool->active_tiles, (size_t)new_cap * sizeof(int32_t));
+    if (!new_active) return 0;
+    pool->active_tiles = new_active;
+    uint64_t *new_masks = (uint64_t *)realloc(pool->tile_row_mask, (size_t)new_cap * sizeof(uint64_t));
+    if (!new_masks) return 0;
+    pool->tile_row_mask = new_masks;
+    uint8_t *new_blocks = (uint8_t *)realloc(pool->tile_blocks, (size_t)new_cap * (size_t)TILE_PIXELS);
+    if (!new_blocks) return 0;
+    pool->tile_blocks = new_blocks;
+    pool->block_cap = new_cap;
+    return 1;
+}
+
+static int32_t raster_capsule_to_sparse_tiles(
+    SparseTilePool *pool,
+    int32_t *active_count,
+    int32_t W,
+    int32_t H,
+    int32_t tiles_x,
     float x0,
     float y0,
     float r0,
@@ -261,18 +322,27 @@ static void raster_capsule_to_cov(
     float y1,
     float r1
 ) {
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(r0) ||
+        !isfinite(x1) || !isfinite(y1) || !isfinite(r1)) {
+        return 1;
+    }
     float max_r = (r0 > r1) ? r0 : r1;
+    if (max_r < 0.0f) max_r = 0.0f;
     float pad = max_r + 1.5f;
     float min_fx = (x0 < x1 ? x0 : x1) - pad;
     float max_fx = (x0 > x1 ? x0 : x1) + pad;
     float min_fy = (y0 < y1 ? y0 : y1) - pad;
     float max_fy = (y0 > y1 ? y0 : y1) + pad;
 
-    int32_t sx0 = clampi((int32_t)floorf(min_fx) - bx0, 0, bw);
-    int32_t sx1 = clampi((int32_t)ceilf(max_fx) - bx0, 0, bw);
-    int32_t sy0 = clampi((int32_t)floorf(min_fy) - by0, 0, bh);
-    int32_t sy1 = clampi((int32_t)ceilf(max_fy) - by0, 0, bh);
-    if (sx0 >= sx1 || sy0 >= sy1) return;
+    if (max_fx <= 0.0f || min_fx >= (float)W || max_fy <= 0.0f || min_fy >= (float)H) {
+        return 1;
+    }
+
+    int32_t gx0 = clampi((int32_t)floorf(clampf(min_fx, 0.0f, (float)W)), 0, W);
+    int32_t gx1 = clampi((int32_t)ceilf(clampf(max_fx, 0.0f, (float)W)), 0, W);
+    int32_t gy0 = clampi((int32_t)floorf(clampf(min_fy, 0.0f, (float)H)), 0, H);
+    int32_t gy1 = clampi((int32_t)ceilf(clampf(max_fy, 0.0f, (float)H)), 0, H);
+    if (gx0 >= gx1 || gy0 >= gy1) return 1;
 
     float vx = x1 - x0;
     float vy = y1 - y0;
@@ -280,36 +350,303 @@ static void raster_capsule_to_cov(
     float inv_len2 = (len2 > 1e-8f) ? (1.0f / len2) : 0.0f;
     float dr = r1 - r0;
 
-    for (int32_t ly = sy0; ly < sy1; ++ly) {
-        float py = (float)(by0 + ly) + 0.5f;
-        float dy0 = py - y0;
-        uint8_t *crow = cov_buf + (size_t)ly * (size_t)bw;
-        for (int32_t lx = sx0; lx < sx1; ++lx) {
-            float px = (float)(bx0 + lx) + 0.5f;
-            float dx0 = px - x0;
-            float t = (dx0 * vx + dy0 * vy) * inv_len2;
-            if (t < 0.0f) t = 0.0f;
-            else if (t > 1.0f) t = 1.0f;
+    float abs_vy = fabsf(vy);
+    int32_t use_row_clip = (abs_vy > 1e-3f && abs_vy >= 0.1f * fabsf(vx)) ? 1 : 0;
+    float slope_xy = use_row_clip ? (vx / vy) : 0.0f;
+    float row_half_w = use_row_clip ? (pad * sqrtf(len2) / abs_vy + 1.0f) : 0.0f;
 
-            float ddx = dx0 - t * vx;
-            float ddy = dy0 - t * vy;
-            float dist2 = ddx * ddx + ddy * ddy;
-            float rad = r0 + t * dr;
-            float outer = rad + 0.65f;
-            if (dist2 >= outer * outer) continue;
+    int32_t tx0 = gx0 >> TILE_SHIFT;
+    int32_t tx1 = (gx1 - 1) >> TILE_SHIFT;
+    int32_t ty0 = gy0 >> TILE_SHIFT;
+    int32_t ty1 = (gy1 - 1) >> TILE_SHIFT;
 
-            float cov;
-            float inner = rad - 0.55f;
-            if (inner > 0.0f && dist2 <= inner * inner) {
-                cov = 1.0f;
-            } else {
-                float dist = sqrtf(dist2);
-                cov = clampf(0.55f + rad - dist, 0.0f, 1.0f);
+    float tile_reach = 46.0f + pad;
+    float tile_reach2 = tile_reach * tile_reach;
+
+    for (int32_t ty = ty0; ty <= ty1; ++ty) {
+        int32_t tile_y0 = ty << TILE_SHIFT;
+        int32_t ly0 = (gy0 > tile_y0) ? (gy0 - tile_y0) : 0;
+        int32_t ly1 = (gy1 < tile_y0 + TILE_SIZE) ? (gy1 - tile_y0) : TILE_SIZE;
+        float cy = (float)tile_y0 + 32.0f;
+        float cdy = cy - y0;
+        int32_t row_tid = ty * tiles_x;
+
+        for (int32_t tx = tx0; tx <= tx1; ++tx) {
+            int32_t tile_x0 = tx << TILE_SHIFT;
+
+            /* Exact conservative tile-center-to-segment distance reject (skips empty diagonal bbox tiles) */
+            float cx = (float)tile_x0 + 32.0f;
+            float cdx = cx - x0;
+            float ct = (cdx * vx + cdy * vy) * inv_len2;
+            if (ct < 0.0f) ct = 0.0f;
+            else if (ct > 1.0f) ct = 1.0f;
+            float tdx = cdx - ct * vx;
+            float tdy = cdy - ct * vy;
+            if (tdx * tdx + tdy * tdy > tile_reach2) continue;
+
+            int32_t tid = row_tid + tx;
+            int32_t slot = pool->tile_slot[tid];
+            if (slot < 0) {
+                if (!sparse_pool_ensure_blocks(pool, *active_count + 1)) {
+                    return 0;
+                }
+                slot = (*active_count)++;
+                pool->tile_slot[tid] = slot;
+                pool->active_tiles[slot] = tid;
+                pool->tile_row_mask[slot] = 0ULL;
+                memset(pool->tile_blocks + (size_t)slot * (size_t)TILE_PIXELS, 0, (size_t)TILE_PIXELS);
             }
-            uint8_t c8 = (uint8_t)(cov * 255.0f + 0.5f);
-            if (c8 > crow[lx]) {
-                crow[lx] = c8;
+
+            uint8_t *tile_cov = pool->tile_blocks + (size_t)slot * (size_t)TILE_PIXELS;
+            uint64_t rmask = pool->tile_row_mask[slot];
+            int32_t lx0 = (gx0 > tile_x0) ? (gx0 - tile_x0) : 0;
+            int32_t lx1 = (gx1 < tile_x0 + TILE_SIZE) ? (gx1 - tile_x0) : TILE_SIZE;
+
+            for (int32_t ly = ly0; ly < ly1; ++ly) {
+                float py = (float)(tile_y0 + ly) + 0.5f;
+                float dy0 = py - y0;
+                int32_t rlx0 = lx0;
+                int32_t rlx1 = lx1;
+                if (use_row_clip) {
+                    float x_ctr = x0 + dy0 * slope_xy;
+                    int32_t cx0 = (int32_t)floorf(x_ctr - row_half_w) - tile_x0;
+                    int32_t cx1 = (int32_t)ceilf(x_ctr + row_half_w) - tile_x0;
+                    if (cx0 > rlx0) rlx0 = cx0;
+                    if (cx1 < rlx1) rlx1 = cx1;
+                    if (rlx0 >= rlx1) continue;
+                }
+                uint8_t *crow = tile_cov + (size_t)ly * (size_t)TILE_SIZE;
+                int32_t row_hit = 0;
+                for (int32_t lx = rlx0; lx < rlx1; ++lx) {
+                    float px = (float)(tile_x0 + lx) + 0.5f;
+                    float dx0 = px - x0;
+                    float t = (dx0 * vx + dy0 * vy) * inv_len2;
+                    if (t < 0.0f) t = 0.0f;
+                    else if (t > 1.0f) t = 1.0f;
+
+                    float ddx = dx0 - t * vx;
+                    float ddy = dy0 - t * vy;
+                    float dist2 = ddx * ddx + ddy * ddy;
+                    float rad = r0 + t * dr;
+                    float outer = rad + 0.65f;
+                    if (dist2 >= outer * outer) continue;
+
+                    float cov;
+                    float inner = rad - 0.55f;
+                    if (inner > 0.0f && dist2 <= inner * inner) {
+                        cov = 1.0f;
+                    } else {
+                        float dist = sqrtf(dist2);
+                        cov = clampf(0.55f + rad - dist, 0.0f, 1.0f);
+                    }
+                    uint8_t c8 = (uint8_t)(cov * 255.0f + 0.5f);
+                    if (c8 > crow[lx]) {
+                        crow[lx] = c8;
+                        row_hit = 1;
+                    }
+                }
+                if (row_hit) {
+                    rmask |= ((uint64_t)1u << (uint32_t)ly);
+                }
             }
+            pool->tile_row_mask[slot] = rmask;
+        }
+    }
+    return 1;
+}
+
+static int32_t raster_single_stroke(
+    uint8_t *bgra,
+    int32_t W,
+    int32_t H,
+    int32_t tiles_x,
+    const float *pts_x,
+    const float *pts_y,
+    const float *pts_r,
+    const float *prefix_len,
+    const uint32_t *stroke_off,
+    const uint32_t *stroke_rgba,
+    const float *stroke_len,
+    int32_t s,
+    int32_t is_partial,
+    float partial_limit,
+    float offset_y,
+    uint64_t *dirty_bits,
+    int32_t num_words,
+    float *out_tip_x,
+    float *out_tip_y
+) {
+    uint32_t i0 = stroke_off[s];
+    uint32_t i1 = stroke_off[s + 1];
+    if (i1 < i0 + 2u) return 0;
+
+    float slen = (stroke_len[s] > 1.0f) ? stroke_len[s] : 1.0f;
+    float draw_limit = is_partial ? partial_limit : slen;
+
+    float tip_x = pts_x[i0];
+    float tip_y = pts_y[i0] - offset_y;
+
+    SparseTilePool *pool = &g_tile_pool;
+    int32_t active_count = 0;
+    int32_t ok = 1;
+
+    for (uint32_t i = i0; i + 1u < i1; ++i) {
+        float cur = prefix_len[i];
+        float nxt = prefix_len[i + 1u];
+        float seg = nxt - cur;
+        if (seg < 1e-5f) continue;
+
+        float x0 = pts_x[i];
+        float y0 = pts_y[i] - offset_y;
+        float r0 = pts_r[i];
+        float x1 = pts_x[i + 1u];
+        float y1 = pts_y[i + 1u] - offset_y;
+        float r1 = pts_r[i + 1u];
+
+        int32_t done = (nxt > draw_limit) ? 1 : 0;
+        if (done) {
+            float frac = clampf((draw_limit - cur) / seg, 0.0f, 1.0f);
+            x1 = x0 + (x1 - x0) * frac;
+            y1 = y0 + (y1 - y0) * frac;
+            r1 = r0 + (r1 - r0) * frac;
+        }
+        tip_x = x1;
+        tip_y = y1;
+
+        if (!raster_capsule_to_sparse_tiles(pool, &active_count, W, H, tiles_x, x0, y0, r0, x1, y1, r1)) {
+            ok = 0;
+            break;
+        }
+        if (done) break;
+    }
+
+    if (ok && active_count > 0) {
+        uint32_t rgba = stroke_rgba[s];
+        uint8_t sr = (uint8_t)(rgba & 0xFFu);
+        uint8_t sg = (uint8_t)((rgba >> 8) & 0xFFu);
+        uint8_t sb = (uint8_t)((rgba >> 16) & 0xFFu);
+        uint32_t sa = (rgba >> 24) & 0xFFu;
+        if (sa == 0u) sa = 242u; /* 0.95 default */
+
+        size_t stride = (size_t)W * 4u;
+        for (int32_t k = 0; k < active_count; ++k) {
+            uint64_t rmask = pool->tile_row_mask[k];
+            if (!rmask) continue;
+            int32_t tid = pool->active_tiles[k];
+            int32_t ty = tid / tiles_x;
+            int32_t tx = tid - ty * tiles_x;
+            int32_t tile_x0 = tx << TILE_SHIFT;
+            int32_t tile_y0 = ty << TILE_SHIFT;
+            int32_t tw = (tile_x0 + TILE_SIZE <= W) ? TILE_SIZE : (W - tile_x0);
+            int32_t th = (tile_y0 + TILE_SIZE <= H) ? TILE_SIZE : (H - tile_y0);
+
+            const uint8_t *tile_cov = pool->tile_blocks + (size_t)k * (size_t)TILE_PIXELS;
+            int32_t wrote_any = 0;
+            while (rmask) {
+#if defined(__GNUC__) || defined(__clang__)
+                int32_t ly = __builtin_ctzll(rmask);
+#else
+                int32_t ly = 0;
+                while (((rmask >> ly) & 1ULL) == 0ULL) ++ly;
+#endif
+                rmask &= (rmask - 1ULL);
+                if (ly >= th) continue;
+                const uint8_t *crow = tile_cov + (size_t)ly * (size_t)TILE_SIZE;
+                uint8_t *drow = bgra + (size_t)(tile_y0 + ly) * stride + (size_t)tile_x0 * 4u;
+                for (int32_t lx = 0; lx < tw; ++lx) {
+                    uint32_t c = crow[lx];
+                    if (c == 0u) continue;
+                    uint32_t a = (c * sa + 127u) / 255u;
+                    if (a == 0u) continue;
+                    blend_pixel_over(drow + (size_t)lx * 4u, sb, sg, sr, a);
+                    wrote_any = 1;
+                }
+            }
+
+            if (wrote_any && dirty_bits && num_words > 0) {
+                int32_t word = tid >> 6;
+                if (word >= 0 && word < num_words) {
+                    dirty_bits[word] |= ((uint64_t)1u << (uint32_t)(tid & 63));
+                }
+            }
+        }
+    }
+
+    /* Reset only touched tile_slot entries in O(active_count) */
+    for (int32_t k = 0; k < active_count; ++k) {
+        pool->tile_slot[pool->active_tiles[k]] = -1;
+    }
+
+    if (out_tip_x) *out_tip_x = tip_x;
+    if (out_tip_y) *out_tip_y = tip_y;
+    return 1;
+}
+
+INKFLOW_API void inkflow_draw_strokes_range(
+    uint8_t *bgra,
+    int32_t W,
+    int32_t H,
+    const float *pts_x,
+    const float *pts_y,
+    const float *pts_r,
+    const float *prefix_len,
+    const uint32_t *stroke_off,
+    const uint32_t *stroke_rgba,
+    const float *stroke_len,
+    int32_t num_strokes,
+    int32_t start_stroke,
+    int32_t end_stroke,
+    int32_t is_partial,
+    float partial_limit,
+    float offset_y,
+    uint64_t *dirty_bits,
+    int32_t num_words,
+    float *out_tip_x,
+    float *out_tip_y,
+    uint32_t *out_tip_rgba,
+    int32_t *out_has_tip
+) {
+    if (out_has_tip) *out_has_tip = 0;
+    if (!bgra || !pts_x || !pts_y || !pts_r || !prefix_len || !stroke_off || !stroke_rgba || !stroke_len) return;
+    if (W <= 0 || H <= 0 || num_strokes <= 0) return;
+
+    int32_t s0 = clampi(start_stroke, 0, num_strokes);
+    int32_t s1 = clampi(end_stroke, s0, num_strokes);
+    int32_t do_partial = (is_partial && s1 < num_strokes) ? 1 : 0;
+    if (s0 >= s1 && !do_partial) return;
+
+    int32_t tiles_x = (W + TILE_SIZE - 1) >> TILE_SHIFT;
+    int32_t tiles_y = (H + TILE_SIZE - 1) >> TILE_SHIFT;
+    if (tiles_x <= 0 || tiles_y <= 0 || tiles_x > INT32_MAX / tiles_y) return;
+    int32_t num_tiles = tiles_x * tiles_y;
+    if (!sparse_pool_ensure_slots(&g_tile_pool, num_tiles)) return;
+
+    for (int32_t s = s0; s < s1; ++s) {
+        raster_single_stroke(
+            bgra, W, H, tiles_x,
+            pts_x, pts_y, pts_r, prefix_len,
+            stroke_off, stroke_rgba, stroke_len,
+            s, 0, 0.0f, offset_y,
+            dirty_bits, num_words,
+            NULL, NULL
+        );
+    }
+
+    if (do_partial) {
+        float tip_x = 0.0f;
+        float tip_y = 0.0f;
+        if (raster_single_stroke(
+                bgra, W, H, tiles_x,
+                pts_x, pts_y, pts_r, prefix_len,
+                stroke_off, stroke_rgba, stroke_len,
+                s1, 1, partial_limit, offset_y,
+                dirty_bits, num_words,
+                &tip_x, &tip_y
+            )) {
+            if (out_tip_x) *out_tip_x = tip_x;
+            if (out_tip_y) *out_tip_y = tip_y;
+            if (out_tip_rgba) *out_tip_rgba = stroke_rgba[s1];
+            if (out_has_tip) *out_has_tip = 1;
         }
     }
 }
@@ -346,116 +683,33 @@ INKFLOW_API void inkflow_draw_strokes(
     float p_clamped = clampf(progress, 0.0f, 1.0f);
     float target_len = p_clamped * total_len;
     float acc = 0.0f;
+    int32_t done_count = 0;
+    int32_t is_partial = 0;
+    float partial_limit = 0.0f;
 
     for (int32_t s = 0; s < num_strokes; ++s) {
         if (acc >= target_len) break;
         float slen = (stroke_len[s] > 1.0f) ? stroke_len[s] : 1.0f;
-        uint32_t i0 = stroke_off[s];
-        uint32_t i1 = stroke_off[s + 1];
-        if (i1 < i0 + 2u) {
-            acc += slen;
-            continue;
-        }
-
-        int32_t is_partial = (acc + slen > target_len) ? 1 : 0;
-        float draw_limit = is_partial ? (target_len - acc) : slen;
-
-        /* Compute tight bounding box for this stroke */
-        float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f, max_r = 1.0f;
-        for (uint32_t i = i0; i < i1; ++i) {
-            float px = pts_x[i];
-            float py = pts_y[i] - offset_y;
-            float pr = pts_r[i];
-            if (px < min_x) min_x = px;
-            if (px > max_x) max_x = px;
-            if (py < min_y) min_y = py;
-            if (py > max_y) max_y = py;
-            if (pr > max_r) max_r = pr;
-            if (is_partial && prefix_len[i] >= draw_limit && i > i0) break;
-        }
-
-        float pad = max_r + 2.5f;
-        int32_t bx0 = clampi((int32_t)floorf(min_x - pad), 0, W);
-        int32_t by0 = clampi((int32_t)floorf(min_y - pad), 0, H);
-        int32_t bx1 = clampi((int32_t)ceilf(max_x + pad), 0, W);
-        int32_t by1 = clampi((int32_t)ceilf(max_y + pad), 0, H);
-        int32_t bw = bx1 - bx0;
-        int32_t bh = by1 - by0;
-
-        float tip_x = pts_x[i0];
-        float tip_y = pts_y[i0] - offset_y;
-
-        if (bw > 0 && bh > 0) {
-            if ((size_t)bw > SIZE_MAX / (size_t)bh) return;
-            size_t area = (size_t)bw * (size_t)bh;
-            uint8_t stack_cov[16384];
-            uint8_t *cov_buf = stack_cov;
-            if (area <= sizeof(stack_cov)) {
-                memset(cov_buf, 0, area);
-            } else {
-                cov_buf = (uint8_t *)calloc(area, 1u);
-                if (!cov_buf) return;
-            }
-
-            for (uint32_t i = i0; i + 1u < i1; ++i) {
-                float cur = prefix_len[i];
-                float nxt = prefix_len[i + 1u];
-                float seg = nxt - cur;
-                if (seg < 1e-5f) continue;
-
-                float x0 = pts_x[i];
-                float y0 = pts_y[i] - offset_y;
-                float r0 = pts_r[i];
-                float x1 = pts_x[i + 1u];
-                float y1 = pts_y[i + 1u] - offset_y;
-                float r1 = pts_r[i + 1u];
-
-                int32_t done = (nxt > draw_limit) ? 1 : 0;
-                if (done) {
-                    float frac = clampf((draw_limit - cur) / seg, 0.0f, 1.0f);
-                    x1 = x0 + (x1 - x0) * frac;
-                    y1 = y0 + (y1 - y0) * frac;
-                    r1 = r0 + (r1 - r0) * frac;
-                }
-                tip_x = x1;
-                tip_y = y1;
-
-                raster_capsule_to_cov(cov_buf, bx0, by0, bw, bh, x0, y0, r0, x1, y1, r1);
-                if (done) break;
-            }
-
-            /* Single-pass alpha composite onto BGRA8 (zero joint overlap dots!) */
-            uint32_t rgba = stroke_rgba[s];
-            uint8_t sr = (uint8_t)(rgba & 0xFFu);
-            uint8_t sg = (uint8_t)((rgba >> 8) & 0xFFu);
-            uint8_t sb = (uint8_t)((rgba >> 16) & 0xFFu);
-            uint32_t sa = (rgba >> 24) & 0xFFu;
-            if (sa == 0u) sa = 242u; /* 0.95 default */
-
-            size_t stride = (size_t)W * 4u;
-            for (int32_t ly = 0; ly < bh; ++ly) {
-                const uint8_t *crow = cov_buf + (size_t)ly * (size_t)bw;
-                uint8_t *drow = bgra + (size_t)(by0 + ly) * stride + (size_t)bx0 * 4u;
-                for (int32_t lx = 0; lx < bw; ++lx) {
-                    uint32_t c = crow[lx];
-                    if (c == 0u) continue;
-                    uint32_t a = (c * sa + 127u) / 255u;
-                    blend_pixel_over(drow + (size_t)lx * 4u, sb, sg, sr, a);
-                }
-            }
-            if (cov_buf != stack_cov) free(cov_buf);
-            mark_dirty_rect(dirty_bits, num_words, W, H, bx0, by0, bx1, by1);
-        }
-
-        if (is_partial) {
-            if (out_tip_x) *out_tip_x = tip_x;
-            if (out_tip_y) *out_tip_y = tip_y;
-            if (out_tip_rgba) *out_tip_rgba = stroke_rgba[s];
-            if (out_has_tip) *out_has_tip = 1;
+        if (acc + slen > target_len) {
+            is_partial = 1;
+            partial_limit = target_len - acc;
             break;
         }
         acc += slen;
+        done_count = s + 1;
     }
+
+    inkflow_draw_strokes_range(
+        bgra, W, H,
+        pts_x, pts_y, pts_r, prefix_len,
+        stroke_off, stroke_rgba, stroke_len,
+        num_strokes,
+        0, done_count,
+        is_partial, partial_limit,
+        offset_y,
+        dirty_bits, num_words,
+        out_tip_x, out_tip_y, out_tip_rgba, out_has_tip
+    );
 }
 
 /* ============================================================================
@@ -869,5 +1123,14 @@ INKFLOW_API void inkflow_fill_polygon_mask(
 }
 
 INKFLOW_API void inkflow_free_scratch(void) {
-    /* No-op: scratch buffers are now allocated per call. Kept for ABI compatibility. */
+    free(g_tile_pool.tile_slot);
+    free(g_tile_pool.active_tiles);
+    free(g_tile_pool.tile_row_mask);
+    free(g_tile_pool.tile_blocks);
+    g_tile_pool.tile_slot = NULL;
+    g_tile_pool.slot_cap = 0;
+    g_tile_pool.active_tiles = NULL;
+    g_tile_pool.tile_row_mask = NULL;
+    g_tile_pool.tile_blocks = NULL;
+    g_tile_pool.block_cap = 0;
 }

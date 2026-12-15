@@ -178,6 +178,32 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.inkflow_draw_strokes.restype = None
 
+    lib.inkflow_draw_strokes_range.argtypes = [
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _F32_P,
+        _F32_P,
+        _F32_P,
+        _F32_P,
+        _U32_P,
+        _U32_P,
+        _F32_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_float,
+        _U64_P,
+        ctypes.c_int32,
+        _F32_P,
+        _F32_P,
+        _U32_P,
+        _I32_P,
+    ]
+    lib.inkflow_draw_strokes_range.restype = None
+
     lib.inkflow_draw_highlighter.argtypes = [
         _U8_P,
         ctypes.c_int32,
@@ -354,6 +380,8 @@ class PackedStrokeBatch:
         "stroke_off",
         "stroke_rgba",
         "stroke_len",
+        "stroke_cum_len",
+        "total_len",
         "num_strokes",
         "colors",
     )
@@ -429,6 +457,16 @@ class PackedStrokeBatch:
         self.stroke_rgba = np.ascontiguousarray(rgbas, dtype=np.uint32)
         self.stroke_len = np.ascontiguousarray(slens, dtype=np.float32)
         self.num_strokes = len(slens)
+        cum = np.empty(self.num_strokes + 1, dtype=np.float32)
+        cum[0] = np.float32(0.0)
+        acc_f32 = np.float32(0.0)
+        one_f32 = np.float32(1.0)
+        for s_idx in range(self.num_strokes):
+            sl = self.stroke_len[s_idx]
+            acc_f32 = np.float32(acc_f32 + (sl if sl > one_f32 else one_f32))
+            cum[s_idx + 1] = acc_f32
+        self.stroke_cum_len = cum
+        self.total_len = float(acc_f32)
         self.colors = colors
 
 
@@ -603,12 +641,22 @@ class NativeWhiteboardScene:
 
         self.reset()
 
+    @property
+    def baked_up_to(self) -> int:
+        return self._baked_up_to
+
+    @baked_up_to.setter
+    def baked_up_to(self, value: int) -> None:
+        self._baked_up_to = int(value)
+        self._active_sub_baked = 0
+
     def reset(self) -> None:
         """Restore baked and active buffers to blank paper for replay or backwards seek."""
         np.copyto(self.baked_buf, self._paper_origin)
         np.copyto(self.frame_buf, self._paper_origin)
         self._dirty_bits.fill(0)
-        self.baked_up_to = 0
+        self._baked_up_to = 0
+        self._active_sub_baked = 0
         self._last_t = -1.0
         for kind, payload, _, _ in self.items:
             if kind == "art" and hasattr(payload, "reset"):
@@ -769,6 +817,81 @@ class NativeWhiteboardScene:
 
         return (None, None)
 
+    def _draw_strokes_range(
+        self,
+        dst_ptr: Any,
+        packed: PackedStrokeBatch,
+        start_stroke: int,
+        end_stroke: int,
+        is_partial: int,
+        partial_limit: float,
+    ) -> Tuple[Optional[str], Optional[Tuple[float, float, Color]]]:
+        if packed.num_strokes == 0:
+            return (None, None)
+        self._lib.inkflow_draw_strokes_range(
+            dst_ptr,
+            self.W,
+            self.H,
+            packed.pts_x.ctypes.data_as(_F32_P),
+            packed.pts_y.ctypes.data_as(_F32_P),
+            packed.pts_r.ctypes.data_as(_F32_P),
+            packed.prefix_len.ctypes.data_as(_F32_P),
+            packed.stroke_off.ctypes.data_as(_U32_P),
+            packed.stroke_rgba.ctypes.data_as(_U32_P),
+            packed.stroke_len.ctypes.data_as(_F32_P),
+            packed.num_strokes,
+            int(start_stroke),
+            int(end_stroke),
+            int(is_partial),
+            float(partial_limit),
+            0.0,
+            self._dirty_ptr,
+            self._num_dirty_words,
+            ctypes.byref(self._out_tx),
+            ctypes.byref(self._out_ty),
+            ctypes.byref(self._out_rgba),
+            ctypes.byref(self._out_has),
+        )
+        if self._out_has.value:
+            rgba = self._out_rgba.value
+            col = ((rgba & 0xFF) / 255.0, ((rgba >> 8) & 0xFF) / 255.0, ((rgba >> 16) & 0xFF) / 255.0)
+            return ("pen", (self._out_tx.value, self._out_ty.value, col))
+        return ("pen", None)
+
+    def _bake_remaining_item(self, idx: int) -> None:
+        kind = self.items[idx][0]
+        packed = self._packed[idx]
+        if kind == "strokes":
+            if self._active_sub_baked < packed.num_strokes:
+                self._draw_strokes_range(
+                    self._baked_ptr,
+                    packed,
+                    self._active_sub_baked,
+                    packed.num_strokes,
+                    0,
+                    0.0,
+                )
+        elif kind == "poly":
+            n_poly = len(packed.polys)
+            for k in range(self._active_sub_baked, n_poly):
+                xs, ys, nv, mode_int, rgba = packed.polys[k]
+                self._lib.inkflow_fill_polygon_mask(
+                    self._baked_ptr,
+                    self._paper_origin_ptr,
+                    self.W,
+                    self.H,
+                    xs.ctypes.data_as(_F32_P),
+                    ys.ctypes.data_as(_F32_P),
+                    nv,
+                    mode_int,
+                    rgba,
+                    1.0,
+                    self._dirty_ptr,
+                    self._num_dirty_words,
+                )
+        else:
+            self._draw_packed_item(self._baked_ptr, idx, 1.0)
+
     def render_frame(self, norm_t: float, offset_y: float = 0.0) -> Tuple[np.ndarray, bool]:
         """Render frame at normalized scene time ``norm_t`` in [0, 1] using dirty-tile restore."""
         norm_t = max(0.0, min(1.0, float(norm_t)))
@@ -776,12 +899,82 @@ class NativeWhiteboardScene:
             self.reset()
         self._last_t = norm_t
 
-        # 1. Bake any newly completed items onto baked_buf (marking their tiles dirty so frame_buf syncs)
-        while self.baked_up_to < len(self.items) and norm_t >= self.items[self.baked_up_to][3]:
-            self._draw_packed_item(self._baked_ptr, self.baked_up_to, 1.0)
+        # 1. Bake any newly completed items onto baked_buf (only remaining unbaked primitives)
+        while self._baked_up_to < len(self.items) and norm_t >= self.items[self._baked_up_to][3]:
+            self._bake_remaining_item(self._baked_up_to)
             self.baked_up_to += 1
 
-        # 2. Restore ONLY dirty 64x64 tiles from baked_buf -> frame_buf (clears dirty_bits)
+        # 2. Sub-primitive bake for active "strokes" / "poly" item before tile restore
+        active_kind: Optional[str] = None
+        active_p: float = 0.0
+        active_done: int = 0
+        active_partial_limit: float = 0.0
+        active_has_partial: bool = False
+        active_poly_lp: float = 0.0
+
+        if self._baked_up_to < len(self.items):
+            kind, _, t0, t1 = self.items[self._baked_up_to]
+            if norm_t > t0:
+                active_kind = kind
+                active_p = min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
+                if kind == "strokes":
+                    packed = self._packed[self._baked_up_to]
+                    if packed.num_strokes > 0 and active_p > 0.0:
+                        target_len = np.float32(np.float32(active_p) * np.float32(packed.total_len))
+                        done_count = int(np.searchsorted(packed.stroke_cum_len, target_len, side="right")) - 1
+                        if done_count < 0:
+                            done_count = 0
+                        elif done_count > packed.num_strokes:
+                            done_count = packed.num_strokes
+                        if done_count > self._active_sub_baked:
+                            self._draw_strokes_range(
+                                self._baked_ptr,
+                                packed,
+                                self._active_sub_baked,
+                                done_count,
+                                0,
+                                0.0,
+                            )
+                            self._active_sub_baked = done_count
+                        active_done = done_count
+                        if done_count < packed.num_strokes and target_len > packed.stroke_cum_len[done_count]:
+                            active_has_partial = True
+                            active_partial_limit = float(np.float32(target_len - packed.stroke_cum_len[done_count]))
+                elif kind == "poly":
+                    packed = self._packed[self._baked_up_to]
+                    n_poly = len(packed.polys)
+                    if n_poly > 0 and active_p > 0.0:
+                        if n_poly == 1:
+                            done_count = 1 if active_p >= 1.0 else 0
+                            lp = active_p if done_count == 0 else 0.0
+                        else:
+                            scaled = active_p * n_poly
+                            done_count = min(n_poly, int(math.floor(scaled)))
+                            lp = max(0.0, min(1.0, scaled - done_count)) if done_count < n_poly else 0.0
+                        if done_count > self._active_sub_baked:
+                            for k in range(self._active_sub_baked, done_count):
+                                xs, ys, nv, mode_int, rgba = packed.polys[k]
+                                self._lib.inkflow_fill_polygon_mask(
+                                    self._baked_ptr,
+                                    self._paper_origin_ptr,
+                                    self.W,
+                                    self.H,
+                                    xs.ctypes.data_as(_F32_P),
+                                    ys.ctypes.data_as(_F32_P),
+                                    nv,
+                                    mode_int,
+                                    rgba,
+                                    1.0,
+                                    self._dirty_ptr,
+                                    self._num_dirty_words,
+                                )
+                            self._active_sub_baked = done_count
+                        active_done = done_count
+                        if done_count < n_poly and lp > 0.001:
+                            active_has_partial = True
+                            active_poly_lp = lp
+
+        # 3. Restore ONLY dirty 64x64 tiles from baked_buf -> frame_buf (clears dirty_bits)
         self._lib.inkflow_tile_restore(
             self._frame_ptr,
             self._baked_ptr,
@@ -791,35 +984,65 @@ class NativeWhiteboardScene:
             self._num_dirty_words,
         )
 
-        # 3. Draw the single active item + pre-baked nib sprite onto frame_buf
+        # 4. Draw ONLY the single active partial primitive + pre-baked nib sprite onto frame_buf
         is_drawing = False
-        if self.baked_up_to < len(self.items):
-            _, _, t0, t1 = self.items[self.baked_up_to]
-            if norm_t > t0:
-                p = min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
-                tool, tip = self._draw_packed_item(self._frame_ptr, self.baked_up_to, p)
-                if tip is not None and tool in ("pen", "hl"):
-                    is_drawing = True
-                    tx, ty = tip[0], tip[1]
-                    if math.isfinite(tx) and math.isfinite(ty):
-                        sprite = _bake_nib_sprite(tool, tip[2])
-                        dst_x = int(round(tx)) - sprite.anchor_x
-                        dst_y = int(round(ty)) - sprite.anchor_y
-                        if dst_x < self.W and dst_y < self.H and dst_x + sprite.w > 0 and dst_y + sprite.h > 0:
-                            self._lib.inkflow_blit_sprite(
-                                self._frame_ptr,
-                                self.W,
-                                self.H,
-                                sprite.bgra.ctypes.data_as(_U8_P),
-                                sprite.w,
-                                sprite.h,
-                                sprite.row_x0.ctypes.data_as(_I32_P),
-                                sprite.row_x1.ctypes.data_as(_I32_P),
-                                dst_x,
-                                dst_y,
-                                self._dirty_ptr,
-                                self._num_dirty_words,
-                            )
+        if active_kind is not None:
+            tool: Optional[str] = None
+            tip: Optional[Tuple[float, float, Color]] = None
+            if active_kind == "strokes":
+                if active_has_partial:
+                    packed = self._packed[self._baked_up_to]
+                    tool, tip = self._draw_strokes_range(
+                        self._frame_ptr,
+                        packed,
+                        active_done,
+                        active_done,
+                        1,
+                        active_partial_limit,
+                    )
+            elif active_kind == "poly":
+                if active_has_partial:
+                    packed = self._packed[self._baked_up_to]
+                    xs, ys, nv, mode_int, rgba = packed.polys[active_done]
+                    self._lib.inkflow_fill_polygon_mask(
+                        self._frame_ptr,
+                        self._paper_origin_ptr,
+                        self.W,
+                        self.H,
+                        xs.ctypes.data_as(_F32_P),
+                        ys.ctypes.data_as(_F32_P),
+                        nv,
+                        mode_int,
+                        rgba,
+                        float(active_poly_lp),
+                        self._dirty_ptr,
+                        self._num_dirty_words,
+                    )
+            else:
+                tool, tip = self._draw_packed_item(self._frame_ptr, self._baked_up_to, active_p)
+
+            if tip is not None and tool in ("pen", "hl"):
+                is_drawing = True
+                tx, ty = tip[0], tip[1]
+                if math.isfinite(tx) and math.isfinite(ty):
+                    sprite = _bake_nib_sprite(tool, tip[2])
+                    dst_x = int(round(tx)) - sprite.anchor_x
+                    dst_y = int(round(ty)) - sprite.anchor_y
+                    if dst_x < self.W and dst_y < self.H and dst_x + sprite.w > 0 and dst_y + sprite.h > 0:
+                        self._lib.inkflow_blit_sprite(
+                            self._frame_ptr,
+                            self.W,
+                            self.H,
+                            sprite.bgra.ctypes.data_as(_U8_P),
+                            sprite.w,
+                            sprite.h,
+                            sprite.row_x0.ctypes.data_as(_I32_P),
+                            sprite.row_x1.ctypes.data_as(_I32_P),
+                            dst_x,
+                            dst_y,
+                            self._dirty_ptr,
+                            self._num_dirty_words,
+                        )
 
         if self.viewport_h is not None:
             y0 = int(round(max(0.0, min(float(self.H - self.viewport_h), offset_y))))
