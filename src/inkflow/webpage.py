@@ -1113,6 +1113,47 @@ class WebpageCanvas:
                 raise RuntimeError(f"ffmpeg exited with code {rc}: {stderr}")
         return out
 
+    def _render_keyframe_bgra(self, norm_t: float = 1.0) -> np.ndarray:
+        """Render a single composed BGRA keyframe at ``norm_t`` in [0, 1]."""
+        tl = self._compile_timeline()
+        total_dur = tl["total_dur"]
+        norm_t = max(0.0, min(1.0, float(norm_t)))
+        t_sec = norm_t * total_dur
+        oy = tl["cam_y_at"](t_sec)
+
+        doc_scene = IncrementalWhiteboardScene(
+            self.stage_buf,
+            tl["sched_doc"],
+            W=self.stage_buf.shape[1],
+            H=self.total_h,
+            viewport_h=self.view_doc_h if self.total_h > self.view_doc_h else None,
+            backend=self.backend,
+        )
+        doc_frame, _ = doc_scene.render_frame(norm_t, offset_y=oy)
+        if self.aspect == "16:9":
+            frame = np.ascontiguousarray(doc_frame)
+        else:
+            frame = np.empty((self.height, self.width, 4), dtype=np.uint8)
+            frame[: self.view_doc_h, :, :] = doc_frame
+            active_pad = self._pad_bg
+            if self._pad_bg is not None and tl["abs_pad_groups"]:
+                chosen = tl["abs_pad_groups"][0][1]
+                for st_t, grp in tl["abs_pad_groups"]:
+                    if t_sec >= st_t:
+                        chosen = grp
+                sched_p = [(k, p, t0 / total_dur, t1 / total_dur) for k, p, t0, t1 in chosen]
+                sc_p = IncrementalWhiteboardScene(
+                    self._pad_bg, sched_p, W=self.width, H=self.pad_h, backend=self.backend
+                )
+                active_pad, _ = sc_p.render_frame(norm_t)
+            assert active_pad is not None and self._pad_mask is not None
+            pad_top = self.height - self.pad_h
+            roi = frame[pad_top : self.height, :, :]
+            roi[self._pad_mask > 127] = active_pad[self._pad_mask > 127]
+
+        z, fx, fy = tl["zoom_at"](t_sec)
+        return _apply_zoom_and_shake(frame, z, fx, fy, 0.0, 0.0)
+
     def render_gif(
         self,
         out_path: Union[str, Path],
@@ -1122,15 +1163,25 @@ class WebpageCanvas:
         colors: int = 128,
     ) -> Path:
         """Render the animated roast/annotation sequence to an optimized looping GIF."""
-        from PIL import Image
+        from ._gif import StreamingGifWriter, bgra_to_pil_rgb
+
+        if speed <= 0.0:
+            raise ValueError(f"speed must be > 0, got {speed}")
 
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        frame_ms = int(round(1000 / fps))
-        pil_frames = [Image.fromarray(f[:, :, [2, 1, 0]], mode="RGB") for f in self.iter_frames(fps=fps, hold_end_s=hold_end_s, speed=speed)]
-        palette_img = pil_frames[-1].quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
-        quantized = [f.quantize(palette=palette_img, dither=Image.Dither.NONE) for f in pil_frames]
-        quantized[0].save(str(out), save_all=True, append_images=quantized[1:], duration=frame_ms, loop=0, optimize=True)
+        frame_ms = 1000.0 / fps
+
+        # Sample final keyframe at norm_t=1.0 for the shared MEDIANCUT palette
+        ref_rgb = bgra_to_pil_rgb(self._render_keyframe_bgra(1.0))
+
+        with StreamingGifWriter(out, ref_rgb, colors=colors, loop=0) as writer:
+            del ref_rgb
+            for bgra in self.iter_frames(fps=fps, hold_end_s=0.0, speed=speed):
+                writer.add_bgra_frame(bgra, duration_ms=frame_ms)
+            if hold_end_s > 0.0:
+                writer.extend_last_frame(hold_end_s * 1000.0)
+
         return out
 
     def apply_script(self, beats: Sequence[Dict[str, Any]]) -> "WebpageCanvas":
