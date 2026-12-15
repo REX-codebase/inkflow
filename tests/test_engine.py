@@ -599,6 +599,103 @@ class TestInkFlowEngine(unittest.TestCase):
         self.assertIsInstance(resolved, VoiceClonnxService)
         self.assertEqual(resolved.profile.speaker_id, "rex")
 
+    def test_voice_profile_path_and_identifier_validation(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        from inkflow import VoiceProfile, analyze_voice_clips, load_builtin_voice_profile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            out_dir = run_dir / "out"
+            out_dir.mkdir()
+
+            # 1. analyze_voice_clips rejects traversal/separator/invalid speaker_id and mood keys
+            for bad_speaker in ("../escaped_speaker", "a/b", "a\\b", "", ".", "..", "bad\x00id"):
+                with self.assertRaises(ValueError):
+                    analyze_voice_clips({}, out_dir=out_dir, speaker_id=bad_speaker)
+            self.assertFalse((run_dir / "escaped_speaker_voice_profile.json").exists())
+
+            dummy_wav = run_dir / "dummy.wav"
+            dummy_wav.write_bytes(b"RIFF")
+            for bad_mood in ("../escaped_mood", "sub/mood", "sub\\mood", "", "..", "mood\x00x"):
+                with self.assertRaises(ValueError):
+                    analyze_voice_clips({bad_mood: dummy_wav}, out_dir=out_dir, speaker_id="valid_speaker")
+            self.assertFalse((run_dir / "escaped_mood_24k.wav").exists())
+
+            # Symlink inside out_dir escaping out_dir must also be rejected
+            outside_json = run_dir / "outside_profile.json"
+            symlink_json = out_dir / "sym_speaker_voice_profile.json"
+            symlink_json.symlink_to(outside_json)
+            with self.assertRaises(ValueError):
+                analyze_voice_clips({}, out_dir=out_dir, speaker_id="sym_speaker")
+            self.assertFalse(outside_json.exists())
+
+            # Valid empty analyze_voice_clips still writes inside out_dir
+            ok_prof = analyze_voice_clips({}, out_dir=out_dir, speaker_id="speaker_01")
+            self.assertEqual(ok_prof.speaker_id, "speaker_01")
+            self.assertTrue((out_dir / "speaker_01_voice_profile.json").exists())
+
+            # 2. load_builtin_voice_profile rejects paths, traversal, separators, and NUL bytes
+            canary_dir = run_dir / "canary_builtin"
+            canary_dir.mkdir()
+            (canary_dir / f"{canary_dir.name}_voice_profile.json").write_text(
+                json.dumps({"speaker_id": "canary", "moods": {}}), encoding="utf-8"
+            )
+            for bad_name in (str(canary_dir), "../rex", "rex/sub", "rex\\sub", "", "..", "rex\x00"):
+                with self.assertRaises(ValueError):
+                    load_builtin_voice_profile(bad_name)
+            with self.assertRaises(FileNotFoundError):
+                load_builtin_voice_profile("nonexistent_voice_id")
+            self.assertEqual(load_builtin_voice_profile("rex").speaker_id, "rex")
+
+            # 3. VoiceProfile.ref_clip_for rejects traversal, absolute paths, and escaping symlinks
+            outside_canary = run_dir / "outside_canary.wav"
+            outside_canary.write_bytes(b"canary")
+
+            prof_dir = run_dir / "custom_prof"
+            prof_dir.mkdir()
+            inside_clip = prof_dir / "explainer_24k.wav"
+            inside_clip.write_bytes(b"ok")
+
+            for bad_ref in ("../outside_canary.wav", "..\\outside_canary.wav", str(outside_canary), "bad\x00.wav"):
+                profile_json = prof_dir / "profile.json"
+                profile_json.write_text(
+                    json.dumps({"speaker_id": "custom", "moods": {"explainer": {"ref_wav": bad_ref}}}),
+                    encoding="utf-8",
+                )
+                loaded = VoiceProfile.load(profile_json)
+                with self.assertRaises(ValueError):
+                    loaded.ref_clip_for("explainer")
+
+            # Symlink inside prof_dir pointing to outside_canary must be rejected
+            escaping_link = prof_dir / "escaped_link.wav"
+            escaping_link.symlink_to(outside_canary)
+            profile_json = prof_dir / "profile_sym.json"
+            profile_json.write_text(
+                json.dumps({"speaker_id": "custom", "moods": {"explainer": {"ref_wav": "escaped_link.wav"}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                VoiceProfile.load(profile_json).ref_clip_for("explainer")
+
+            # Valid custom relative clip inside base_dir works
+            profile_json = prof_dir / "profile_ok.json"
+            profile_json.write_text(
+                json.dumps({"speaker_id": "custom", "moods": {"explainer": {"clean_ref_wav": "explainer_24k.wav"}}}),
+                encoding="utf-8",
+            )
+            resolved_clip = VoiceProfile.load(profile_json).ref_clip_for("explainer")
+            self.assertEqual(resolved_clip, inside_clip.resolve())
+
+            # In-memory VoiceProfile without base_dir never returns untrusted paths
+            unanchored = VoiceProfile(
+                speaker_id="mem",
+                moods={"explainer": {"ref_wav": str(outside_canary)}},
+                base_dir=None,
+            )
+            self.assertIsNone(unanchored.ref_clip_for("explainer"))
+
     def test_native_lib_private_tempdir_fallback_and_dir_safety(self) -> None:
         import shutil
         import stat
