@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import math
-import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +12,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import cv2
 import numpy as np
 
+from ._mp4_stream import stream_bgra_to_mp4
 from .doodles import build_doodle_strokes, build_stamp_strokes, build_sticky_note_items
 from .geometry import add_hand_wobble, curved_arrow_strokes, hand_box_strokes, hand_line_stroke, hand_underline_strokes
 from .glyphs import build_handwriting_strokes, measure_line_width
@@ -579,8 +579,13 @@ class StoryCanvas:
             self._paper_bg = create_notebook_paper_native(self.width, self.height, seed=self.seed) if native_available() else np.frombuffer(create_notebook_paper_surface(self.width, self.height, seed=self.seed).get_data(), dtype=np.uint8).reshape(self.height, self.width, 4).copy()
         return self._paper_bg
 
-    def iter_frames(self, fps: int = 30, hold_end_s: float = 0.9, speed: float = 1.0) -> Iterator[np.ndarray]:
-        tl = self._compile_timeline()
+    def _iter_compiled_frames(
+        self,
+        tl: Dict[str, Any],
+        fps: int,
+        hold_end_s: float,
+        speed: float,
+    ) -> Iterator[np.ndarray]:
         total_dur = tl["total_dur"]
         scene = IncrementalWhiteboardScene(self._get_paper_bg(), tl["sched"], W=self.width, H=self.height, backend=self.backend)
         n_anim = max(2, int(round((total_dur / speed) * fps)))
@@ -597,6 +602,10 @@ class StoryCanvas:
         if last_frame is not None:
             for _ in range(n_hold):
                 yield last_frame
+
+    def iter_frames(self, fps: int = 30, hold_end_s: float = 0.9, speed: float = 1.0) -> Iterator[np.ndarray]:
+        tl = self._compile_timeline()
+        return self._iter_compiled_frames(tl, fps=fps, hold_end_s=hold_end_s, speed=speed)
 
     def render_png(self, out_path: Union[str, Path], norm_t: float = 1.0) -> Path:
         out = Path(out_path)
@@ -631,15 +640,8 @@ class StoryCanvas:
                 cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)])
             cmd.append(str(out))
 
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            assert proc.stdin is not None
-            for frame in self.iter_frames(fps=fps, hold_end_s=hold_end_s, speed=speed):
-                proc.stdin.write(np.ascontiguousarray(frame).tobytes())
-            proc.stdin.close()
-            stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-            if proc.stderr:
-                proc.stderr.close()
-            rc = proc.wait()
-            if rc != 0:
-                raise RuntimeError(f"ffmpeg exited with code {rc}: {stderr}")
+            stream_bgra_to_mp4(
+                cmd,
+                self._iter_compiled_frames(tl, fps=fps, hold_end_s=hold_end_s, speed=speed),
+            )
         return out

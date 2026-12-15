@@ -5,7 +5,6 @@ from __future__ import annotations
 import itertools
 import json
 import math
-import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +13,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 import cv2
 import numpy as np
 
+from ._mp4_stream import stream_bgra_to_mp4
 from .doodles import (
     build_circle_loop_strokes,
     build_curly_brace_strokes,
@@ -929,11 +929,15 @@ class WebpageCanvas:
             "sfx_track": sfx_track,
         }
 
-    def iter_frames(self, fps: int = 30, hold_end_s: float = 0.9, speed: float = 1.0) -> Iterator[np.ndarray]:
-        """Yield ``(height, width, 4)`` uint8 BGRA frames with target tracking, zoom, and screen shake."""
+    def _iter_compiled_frames(
+        self,
+        tl: Dict[str, Any],
+        fps: int,
+        hold_end_s: float,
+        speed: float,
+    ) -> Iterator[np.ndarray]:
         if speed <= 0.0:
             raise ValueError(f"speed must be > 0, got {speed}")
-        tl = self._compile_timeline()
         total_dur = tl["total_dur"]
         eff_dur = total_dur / speed
         n_draw = max(2, int(round(fps * eff_dur)))
@@ -969,7 +973,7 @@ class WebpageCanvas:
                 frame = np.ascontiguousarray(doc_frame)
             else:
                 # Composite top scrolling browser + bottom torn-paper Roast Pad
-                frame = np.empty((self.height, self.width, 4), dtype=np.uint8)
+                frame = np.zeros((self.height, self.width, 4), dtype=np.uint8)
                 frame[: self.view_doc_h, :, :] = doc_frame
                 # Pick active pad scene
                 active_pad = self._pad_bg
@@ -991,6 +995,13 @@ class WebpageCanvas:
         assert last_frame is not None
         for _ in range(n_hold):
             yield last_frame
+
+    def iter_frames(self, fps: int = 30, hold_end_s: float = 0.9, speed: float = 1.0) -> Iterator[np.ndarray]:
+        """Yield ``(height, width, 4)`` uint8 BGRA frames with target tracking, zoom, and screen shake."""
+        if speed <= 0.0:
+            raise ValueError(f"speed must be > 0, got {speed}")
+        tl = self._compile_timeline()
+        return self._iter_compiled_frames(tl, fps=fps, hold_end_s=hold_end_s, speed=speed)
 
     def render_png(self, out_path: Union[str, Path], norm_t: float = 1.0) -> Path:
         """Render a single keyframe at ``norm_t`` in [0, 1] directly to PNG."""
@@ -1085,17 +1096,10 @@ class WebpageCanvas:
                 cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)])
 
             cmd.append(str(out))
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            assert proc.stdin is not None
-            for frame in self.iter_frames(fps=fps, hold_end_s=hold_end_s, speed=speed):
-                proc.stdin.write(np.ascontiguousarray(frame).tobytes())
-            proc.stdin.close()
-            stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-            if proc.stderr:
-                proc.stderr.close()
-            rc = proc.wait()
-            if rc != 0:
-                raise RuntimeError(f"ffmpeg exited with code {rc}: {stderr}")
+            stream_bgra_to_mp4(
+                cmd,
+                self._iter_compiled_frames(tl, fps=fps, hold_end_s=hold_end_s, speed=speed),
+            )
         return out
 
     def render_gif(

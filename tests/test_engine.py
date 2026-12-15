@@ -889,6 +889,337 @@ class TestInkFlowEngine(unittest.TestCase):
             self.assertIn("nesting depth", stderr_buf.getvalue().lower())
             self.assertFalse(os.path.exists(out_path))
 
+    def test_mp4_stream_helper_zero_copy_and_teardown(self) -> None:
+        import io
+        from unittest import mock
+        from inkflow._mp4_stream import stream_bgra_to_mp4, write_bgra_frame
+
+        # C-contiguous frame is written directly as a memoryview without copying
+        frame = np.arange(4 * 6 * 4, dtype=np.uint8).reshape(4, 6, 4)
+        seen_types = []
+
+        class RecordingStream:
+            def __init__(self) -> None:
+                self.chunks: list[bytes] = []
+
+            def write(self, data) -> int:
+                seen_types.append(type(data))
+                self.chunks.append(bytes(data))
+                return len(data)
+
+        stream = RecordingStream()
+        write_bgra_frame(stream, frame)
+        self.assertEqual(seen_types, [memoryview])
+        self.assertEqual(b"".join(stream.chunks), frame.tobytes())
+
+        # Non-contiguous slice falls back to np.ascontiguousarray and writes exact bytes
+        non_contig = frame[:, ::2, :]
+        self.assertFalse(non_contig.flags.c_contiguous)
+        stream2 = RecordingStream()
+        write_bgra_frame(stream2, non_contig)
+        self.assertEqual(b"".join(stream2.chunks), np.ascontiguousarray(non_contig).tobytes())
+
+        # Teardown closes stdin & stderr, waits, and raises RuntimeError on non-zero rc
+        class StubPipe(io.BytesIO):
+            def __init__(self, initial: bytes = b"") -> None:
+                super().__init__(initial)
+                self.was_closed = False
+
+            def close(self) -> None:
+                self.was_closed = True
+                super().close()
+
+        class StubProc:
+            def __init__(self, rc: int = 0, stderr_data: bytes = b"") -> None:
+                self.stdin = StubPipe()
+                self.stderr = StubPipe(stderr_data)
+                self.rc = rc
+                self.waited = False
+
+            def wait(self) -> int:
+                self.waited = True
+                return self.rc
+
+        proc_err = StubProc(rc=2, stderr_data=b"bad codec")
+        with mock.patch("subprocess.Popen", return_value=proc_err):
+            with self.assertRaises(RuntimeError) as ctx:
+                stream_bgra_to_mp4(["ffmpeg"], [frame])
+        self.assertIn("ffmpeg exited with code 2: bad codec", str(ctx.exception))
+        self.assertTrue(proc_err.stdin.was_closed)
+        self.assertTrue(proc_err.stderr.was_closed)
+        self.assertTrue(proc_err.waited)
+
+        # Exception inside frame iterator still tears down stdin, stderr, and waits
+        proc_exc = StubProc(rc=0)
+
+        def failing_frames():
+            yield frame
+            raise ValueError("boom")
+
+        with mock.patch("subprocess.Popen", return_value=proc_exc):
+            with self.assertRaises(ValueError):
+                stream_bgra_to_mp4(["ffmpeg"], failing_frames())
+        self.assertTrue(proc_exc.stdin.was_closed)
+        self.assertTrue(proc_exc.stderr.was_closed)
+        self.assertTrue(proc_exc.waited)
+
+    def test_single_compile_handoff_in_render_mp4(self) -> None:
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from inkflow import NotebookCanvas, StoryCanvas, Storyboard, Transition, WebpageCanvas
+
+        class NullProc:
+            def __init__(self) -> None:
+                self.stdin = self
+                self.stderr = io.BytesIO(b"")
+
+            def write(self, data) -> int:
+                return len(data)
+
+            def close(self) -> None:
+                pass
+
+            def wait(self) -> int:
+                return 0
+
+        sample_html = (
+            "<html><body><h1>Title</h1>"
+            "<p>AI is slipping beyond our control while agents speak neuralese.</p>"
+            "</body></html>"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+
+            # 1. Storyboard._compile_entries runs once during render_mp4
+            c1 = NotebookCanvas(width=320, height=180, seed=1)
+            c1.title("Scene 1")
+            c2 = NotebookCanvas(width=320, height=180, seed=2)
+            c2.title("Scene 2")
+            sb = Storyboard(fps=6, width=320, height=180)
+            sb.add(c1, duration_s=0.4, hold_end_s=0.2, transition=Transition.CROSSFADE(0.2))
+            sb.add(c2, duration_s=0.4, hold_end_s=0.2)
+
+            with mock.patch("subprocess.Popen", side_effect=lambda *a, **kw: NullProc()):
+                with mock.patch.object(sb, "_compile_entries", wraps=sb._compile_entries) as spy_sb:
+                    sb.render_mp4(tmp_p / "sb.mp4", fps=6)
+                    self.assertEqual(spy_sb.call_count, 1)
+
+            # 2. WebpageCanvas._compile_timeline runs once during render_mp4
+            web = WebpageCanvas.from_html(sample_html, url_label="https://example.com", aspect="16:9", use_browser=False)
+            web.highlight("slipping beyond our control", note="Note")
+            with mock.patch("subprocess.Popen", side_effect=lambda *a, **kw: NullProc()):
+                with mock.patch.object(web, "_compile_timeline", wraps=web._compile_timeline) as spy_web:
+                    web.render_mp4(tmp_p / "web.mp4", fps=6, hold_end_s=0.2, speed=2.0)
+                    self.assertEqual(spy_web.call_count, 1)
+
+            # 3. StoryCanvas._compile_timeline runs once during render_mp4
+            story = StoryCanvas(voice="silent", active_camera=True, seed=7)
+            story.title("1757: Bengal", subtitle="Test")
+            story.reveal_full(hold_s=0.2)
+            with mock.patch("subprocess.Popen", side_effect=lambda *a, **kw: NullProc()):
+                with mock.patch.object(story, "_compile_timeline", wraps=story._compile_timeline) as spy_story:
+                    story.render_mp4(tmp_p / "story.mp4", fps=6, hold_end_s=0.2, speed=2.0)
+                    self.assertEqual(spy_story.call_count, 1)
+
+    def test_all_five_mp4_exporters_byte_equivalent(self) -> None:
+        import hashlib
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from inkflow import (
+            INK,
+            IncrementalWhiteboardScene,
+            NotebookCanvas,
+            RoastCanvas,
+            StoryCanvas,
+            Storyboard,
+            Transition,
+            WebpageCanvas,
+            build_handwriting_strokes,
+            create_notebook_paper_native,
+            schedule_sequential,
+        )
+        from inkflow.native_backend import NativeWhiteboardScene
+
+        class HashProc:
+            def __init__(self, hasher) -> None:
+                self.hasher = hasher
+                self.stdin = self
+                self.stderr = io.BytesIO(b"")
+
+            def write(self, data) -> int:
+                self.hasher.update(data)
+                return len(data)
+
+            def close(self) -> None:
+                pass
+
+            def wait(self) -> int:
+                return 0
+
+        def capture_sha256(fn) -> str:
+            h = hashlib.sha256()
+            with mock.patch("subprocess.Popen", side_effect=lambda *a, **kw: HashProc(h)):
+                fn()
+            return h.hexdigest()
+
+        def hash_frames(frames) -> str:
+            h = hashlib.sha256()
+            for f in frames:
+                h.update(np.ascontiguousarray(f).tobytes())
+            return h.hexdigest()
+
+        sample_html = (
+            "<html><body><h1>AI safety cannot wait</h1>"
+            "<p>AI is slipping beyond our control while agents speak neuralese in secret.</p>"
+            "<p>The AI sector will not save itself without new cloud KYC rules.</p>"
+            "</body></html>"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            paper_n = create_notebook_paper_native(320, 180, seed=7)
+            strokes = build_handwriting_strokes("Hello", x=20, y=90, size=28, color=INK, width=2.0)
+            items = schedule_sequential([("strokes", strokes, 1.0)])
+
+            # 1. NativeWhiteboardScene (draw + hold frames)
+            native_sc = NativeWhiteboardScene(paper_n, items, W=320, H=180)
+            mp4_digest = capture_sha256(
+                lambda: native_sc.render_mp4(tmp_p / "native.mp4", fps=6, duration_s=0.5, hold_end_s=0.5)
+            )
+            native_sc.reset()
+            n_draw = max(2, int(round(6 * 0.5)))
+            n_hold = max(0, int(round(6 * 0.5)))
+            ref_h = hashlib.sha256()
+            last_b = b""
+            for i in range(n_draw):
+                bgra, _ = native_sc.render_frame(i / (n_draw - 1))
+                last_b = np.ascontiguousarray(bgra).tobytes()
+                ref_h.update(last_b)
+            for _ in range(n_hold):
+                ref_h.update(last_b)
+            self.assertEqual(mp4_digest, ref_h.hexdigest())
+
+            # 2. IncrementalWhiteboardScene Cairo fallback (draw + hold frames)
+            cairo_sc = IncrementalWhiteboardScene(paper_n, items, W=320, H=180, backend="cairo")
+            cairo_digest = capture_sha256(
+                lambda: cairo_sc.render_mp4(tmp_p / "cairo.mp4", fps=6, duration_s=0.5, hold_end_s=0.5)
+            )
+            cairo_sc.reset()
+            ref_h = hashlib.sha256()
+            last_b = b""
+            for i in range(n_draw):
+                bgra, _ = cairo_sc.render_frame(i / (n_draw - 1))
+                last_b = np.ascontiguousarray(bgra).tobytes()
+                ref_h.update(last_b)
+            for _ in range(n_hold):
+                ref_h.update(last_b)
+            self.assertEqual(cairo_digest, ref_h.hexdigest())
+
+            # 3. Storyboard with transitions and hold frames
+            c1 = NotebookCanvas(width=320, height=180, seed=1)
+            c1.title("Scene One")
+            c2 = NotebookCanvas(width=320, height=180, seed=2)
+            c2.title("Scene Two")
+            sb = Storyboard(fps=6, width=320, height=180)
+            sb.add(c1, duration_s=0.5, hold_end_s=0.35, transition=Transition.CROSSFADE(0.35))
+            sb.add(c2, duration_s=0.5, hold_end_s=0.35)
+            self.assertEqual(
+                capture_sha256(lambda: sb.render_mp4(tmp_p / "sb.mp4", fps=6)),
+                hash_frames(sb.iter_frames(fps=6)),
+            )
+
+            # 4a. WebpageCanvas 16:9
+            web16 = WebpageCanvas.from_html(sample_html, url_label="https://example.com", aspect="16:9", use_browser=False)
+            web16.highlight("slipping beyond our control", note="Check")
+            self.assertEqual(
+                capture_sha256(lambda: web16.render_mp4(tmp_p / "web16.mp4", fps=6, hold_end_s=0.35, speed=2.0)),
+                hash_frames(web16.iter_frames(fps=6, hold_end_s=0.35, speed=2.0)),
+            )
+
+            # 4b. RoastCanvas / WebpageCanvas 9:16
+            roast9 = RoastCanvas.from_html(sample_html, url_label="https://example.com", aspect="9:16", use_browser=False, sfx="auto")
+            roast9.rage_scribble("neuralese", replacement="floats", zoom=1.2, pause_s=0.1)
+            roast9.stamp("COOKED", shake=True)
+            self.assertEqual(
+                capture_sha256(lambda: roast9.render_mp4(tmp_p / "roast9.mp4", fps=6, hold_end_s=0.35, speed=2.0)),
+                hash_frames(roast9.iter_frames(fps=6, hold_end_s=0.35, speed=2.0)),
+            )
+
+            # 5. StoryCanvas
+            story = StoryCanvas(voice="silent", active_camera=True, seed=7)
+            story.title("1757: Bengal", subtitle="Test")
+            story.reveal_full(hold_s=0.3)
+            self.assertEqual(
+                capture_sha256(lambda: story.render_mp4(tmp_p / "story.mp4", fps=6, hold_end_s=0.35, speed=2.0)),
+                hash_frames(story.iter_frames(fps=6, hold_end_s=0.35, speed=2.0)),
+            )
+
+    def test_storyboard_iter_frames_ownership_vs_render_mp4_zero_copy(self) -> None:
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from inkflow import NotebookCanvas, Storyboard, Transition
+        import inkflow.storyboard as sb_mod
+
+        c1 = NotebookCanvas(width=320, height=180, seed=1)
+        c1.title("First")
+        c2 = NotebookCanvas(width=320, height=180, seed=2)
+        c2.title("Second")
+        sb = Storyboard(fps=6, width=320, height=180)
+        sb.add(c1, duration_s=1.0, hold_end_s=0.0, transition=Transition.CROSSFADE(0.35))
+        sb.add(c2, duration_s=1.0, hold_end_s=0.0)
+
+        # Public iter_frames yields distinct owned frame arrays for draw frames
+        frames = list(sb.iter_frames(fps=6))
+        self.assertGreaterEqual(len(frames), 12)
+        # First scene has 6 draw frames; verify each draw frame has distinct memory
+        draw_ptrs = {f.__array_interface__["data"][0] for f in frames[:6]}
+        self.assertEqual(len(draw_ptrs), 6)
+        # Mutating one frame must not mutate another
+        before_val = int(frames[1][0, 0, 0])
+        frames[0][0, 0, 0] ^= 0xFF
+        self.assertEqual(int(frames[1][0, 0, 0]), before_val)
+
+        # render_mp4 passes copy_frames=False and does not copy every draw frame
+        copy_calls = 0
+        orig_fit = sb_mod._fit_frame
+
+        class CopyCountingArray(np.ndarray):
+            def copy(self, order="C"):
+                nonlocal copy_calls
+                copy_calls += 1
+                return np.ndarray.copy(self, order=order)
+
+        def wrapped_fit(bgra, W, H):
+            return orig_fit(bgra, W, H).view(CopyCountingArray)
+
+        class NullProc:
+            def __init__(self) -> None:
+                self.stdin = self
+                self.stderr = io.BytesIO(b"")
+
+            def write(self, data) -> int:
+                return len(data)
+
+            def close(self) -> None:
+                pass
+
+            def wait(self) -> int:
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("subprocess.Popen", side_effect=lambda *a, **kw: NullProc()):
+                with mock.patch.object(sb_mod, "_fit_frame", side_effect=wrapped_fit):
+                    sb.render_mp4(Path(tmp) / "sb_nocopy.mp4", fps=6)
+        # Only 2 copies total for the single transition (last_frame + next_first), NOT 12 draw-frame copies
+        self.assertEqual(copy_calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

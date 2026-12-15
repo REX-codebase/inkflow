@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Sequence, Tuple, Union
@@ -10,6 +9,7 @@ from typing import Callable, Iterator, List, Optional, Sequence, Tuple, Union
 import cv2
 import numpy as np
 
+from ._mp4_stream import stream_bgra_to_mp4
 from .layout import NotebookCanvas, _smoothstep
 from .scene import IncrementalWhiteboardScene
 
@@ -208,10 +208,14 @@ class Storyboard:
         assert target_w is not None and target_h is not None
         return target_w, target_h, compiled
 
-    def iter_frames(self, fps: Optional[int] = None) -> Iterator[np.ndarray]:
-        """Yield ``(H, W, 4)`` uint8 BGRA frames across all scenes and transitions."""
-        eff_fps = int(fps or self.fps)
-        W, H, compiled = self._compile_entries()
+    def _iter_compiled_frames(
+        self,
+        W: int,
+        H: int,
+        compiled: List[Tuple[IncrementalWhiteboardScene, float, float, Optional[Callable[[float], float]], Optional[Union[str, Path]], Optional[Transition]]],
+        eff_fps: int,
+        copy_frames: bool = True,
+    ) -> Iterator[np.ndarray]:
         n_scenes = len(compiled)
 
         # Pre-reset scenes
@@ -227,7 +231,8 @@ class Storyboard:
                 t = i / (n_draw - 1)
                 oy = oy_fn(t) if oy_fn is not None else 0.0
                 raw, _ = sc.render_frame(t, offset_y=oy)
-                last_frame = _fit_frame(raw, W, H).copy()
+                fitted = _fit_frame(raw, W, H)
+                last_frame = fitted.copy() if copy_frames else fitted
                 yield last_frame
 
             assert last_frame is not None
@@ -235,6 +240,8 @@ class Storyboard:
                 yield last_frame
 
             if idx + 1 < n_scenes and trans is not None:
+                if not copy_frames:
+                    last_frame = last_frame.copy()
                 next_sc, _, _, next_oy_fn, _, _ = compiled[idx + 1]
                 next_oy = next_oy_fn(0.0) if next_oy_fn is not None else 0.0
                 next_raw, _ = next_sc.render_frame(0.0, offset_y=next_oy)
@@ -245,6 +252,12 @@ class Storyboard:
                 for k in range(1, n_trans + 1):
                     u = k / n_trans
                     yield _blend_transition_frame(last_frame, next_first, trans, u)
+
+    def iter_frames(self, fps: Optional[int] = None) -> Iterator[np.ndarray]:
+        """Yield ``(H, W, 4)`` uint8 BGRA frames across all scenes and transitions."""
+        eff_fps = int(fps or self.fps)
+        W, H, compiled = self._compile_entries()
+        return self._iter_compiled_frames(W, H, compiled, eff_fps, copy_frames=True)
 
     def render_mp4(
         self,
@@ -313,17 +326,10 @@ class Storyboard:
 
         cmd.append(str(out))
 
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        assert proc.stdin is not None
-        for frame in self.iter_frames(fps=eff_fps):
-            proc.stdin.write(np.ascontiguousarray(frame).tobytes())
-        proc.stdin.close()
-        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        if proc.stderr:
-            proc.stderr.close()
-        rc = proc.wait()
-        if rc != 0:
-            raise RuntimeError(f"ffmpeg exited with code {rc}: {stderr}")
+        stream_bgra_to_mp4(
+            cmd,
+            self._iter_compiled_frames(W, H, compiled, eff_fps, copy_frames=False),
+        )
         return out
 
     def render_gif(
