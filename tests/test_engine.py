@@ -1442,6 +1442,106 @@ class TestInkFlowEngine(unittest.TestCase):
             f"20 diagonal strokes ({ms_diag:.3f} ms/f) exceeded 1.5x of horizontal ({ms_horiz:.3f} ms/f)",
         )
 
+    def test_16x9_deferred_stage_buf_pixel_parity(self):
+        """Deferred 16:9 stage_buf after 25 incremental margin notes matches direct single extension bit-for-bit."""
+        from inkflow import TextSpanIndex, WebpageCanvas
+
+        doc_bgra = np.full((600, 1260, 4), 245, dtype=np.uint8)
+        doc_bgra[:, :, 3] = 255
+        # Add deterministic pattern so document pixels are non-uniform
+        doc_bgra[100:500, 80:1180, 0] = 230
+        doc_bgra[200:400, 120:900, 1] = 215
+
+        canvas = WebpageCanvas(doc_bgra, TextSpanIndex([]), aspect="16:9", ruled_margin=True, seed=42)
+        initial_buf = canvas._stage_buf.copy()
+        initial_h = int(initial_buf.shape[0])
+
+        for i in range(25):
+            y = 100.0 + (i % 6) * 60.0
+            canvas.highlight(
+                (80.0, y, 420.0, y + 32.0),
+                note=f"Incremental note #{i + 1}: verifying exact pixel parity across stage growth",
+            )
+
+        self.assertGreater(canvas.total_h, initial_h)
+
+        # Compare against a fresh canvas directly extended once to the same total_h
+        ref_canvas = WebpageCanvas(doc_bgra, TextSpanIndex([]), aspect="16:9", ruled_margin=True, seed=42)
+        ref_canvas._ensure_stage_height(canvas.total_h)
+        ref_buf = ref_canvas.stage_buf
+
+        got_buf = canvas.stage_buf
+        self.assertEqual(got_buf.shape, (canvas.total_h, 1920, 4))
+        self.assertEqual(got_buf.dtype, np.uint8)
+        self.assertTrue(got_buf.flags["C_CONTIGUOUS"])
+        self.assertTrue(
+            np.array_equal(got_buf, ref_buf),
+            "Incremental 25-note deferred stage_buf does not match single direct extension",
+        )
+
+        # Also verify bit-for-bit parity against the legacy np.tile + np.vstack formula
+        extra = canvas.total_h - initial_h
+        strip_h = min(160, max(40, initial_h - canvas.chrome_h))
+        strip = initial_buf[initial_h - strip_h : initial_h, :, :].copy()
+        strip[:, : canvas.stage_w, :] = 255
+        reps = (extra + strip_h - 1) // strip_h
+        legacy_buf = np.vstack([initial_buf, np.tile(strip, (reps, 1, 1))[:extra]])
+        self.assertTrue(
+            np.array_equal(got_buf, legacy_buf),
+            "Deferred stage_buf does not match legacy np.tile + np.vstack output",
+        )
+
+    def test_16x9_deferred_stage_buf_single_allocation(self):
+        """Authoring 30 height-extending 16:9 margin notes reallocates stage_buf at most once on read."""
+        from unittest import mock
+        from inkflow import TextSpanIndex, WebpageCanvas
+
+        doc_bgra = np.full((400, 1260, 4), 255, dtype=np.uint8)
+        canvas = WebpageCanvas(doc_bgra, TextSpanIndex([]), aspect="16:9", ruled_margin=True, seed=42)
+        initial_buf = canvas._stage_buf
+        initial_h = int(initial_buf.shape[0])
+
+        realloc_count = 0
+        orig_materialize = canvas._materialize_stage_buf
+
+        def counting_materialize():
+            nonlocal realloc_count
+            before = canvas._stage_buf
+            result = orig_materialize()
+            if result is not before:
+                realloc_count += 1
+            return result
+
+        with (
+            mock.patch.object(canvas, "_materialize_stage_buf", side_effect=counting_materialize),
+            mock.patch("inkflow.webpage.np.vstack", wraps=np.vstack) as vstack_spy,
+            mock.patch("inkflow.webpage.np.tile", wraps=np.tile) as tile_spy,
+        ):
+            for i in range(30):
+                y = 90.0 + (i % 5) * 55.0
+                canvas.highlight(
+                    (60.0, y, 360.0, y + 28.0),
+                    note=f"Note #{i + 1}: deferred allocation regression check",
+                )
+
+            # During authoring: total_h grew eagerly, but no buffer reallocation occurred
+            self.assertGreater(canvas.total_h, initial_h)
+            self.assertIs(canvas._stage_buf, initial_buf)
+            self.assertEqual(realloc_count, 0)
+            vstack_spy.assert_not_called()
+            tile_spy.assert_not_called()
+
+            # First read materializes once; second read reuses the finalized buffer
+            buf1 = canvas.stage_buf
+            buf2 = canvas.stage_buf
+            self.assertEqual(realloc_count, 1)
+            self.assertIs(buf1, buf2)
+            self.assertEqual(buf1.shape, (canvas.total_h, 1920, 4))
+            self.assertEqual(buf1.dtype, np.uint8)
+            self.assertTrue(buf1.flags["C_CONTIGUOUS"])
+            vstack_spy.assert_not_called()
+            tile_spy.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
