@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import itertools
 import math
 import os
 import shutil
@@ -387,15 +388,16 @@ class PackedStrokeBatch:
     )
 
     def __init__(self, strokes: Sequence[Any]) -> None:
-        xs: List[float] = []
-        ys: List[float] = []
-        rs: List[float] = []
-        plens: List[float] = []
+        flat_pts: List[Any] = []
+        counts: List[int] = []
         offs: List[int] = [0]
         rgbas: List[int] = []
-        slens: List[float] = []
+        widths: List[float] = []
         colors: List[Color] = []
 
+        total_pts = 0
+        last_col: Any = None
+        last_rgba = 0
         for s in strokes:
             if isinstance(s, dict):
                 pts = s["pts"]
@@ -409,65 +411,97 @@ class PackedStrokeBatch:
             if n < 2:
                 continue
 
-            seg_lens: List[float] = []
-            acc = 0.0
-            local_plen = [0.0]
-            for i in range(n - 1):
-                dx = float(pts[i + 1][0]) - float(pts[i][0])
-                dy = float(pts[i + 1][1]) - float(pts[i][1])
-                seg = math.hypot(dx, dy)
-                seg_lens.append(seg)
-                acc += seg
-                local_plen.append(acc)
-
-            eff_len = max(1.0, acc)
-            # Compute pressure-tapered half-width per segment, then average onto vertices
-            seg_r: List[float] = []
-            for i in range(n - 1):
-                seg = seg_lens[i]
-                dy = float(pts[i + 1][1]) - float(pts[i][1])
-                t_along = (local_plen[i] + seg * 0.5) / eff_len
-                t_c = min(1.0, max(0.05, t_along))
-                w = bw * (0.68 + 0.42 * (math.sin(t_c * math.pi) ** 0.35)) * (
-                    1.0 + 0.32 * max(0.0, dy / (seg + 1e-5))
-                )
-                seg_r.append(0.5 * w)
-
-            for i in range(n):
-                xs.append(float(pts[i][0]))
-                ys.append(float(pts[i][1]))
-                plens.append(local_plen[i])
-                if i == 0:
-                    rs.append(seg_r[0])
-                elif i == n - 1:
-                    rs.append(seg_r[-1])
-                else:
-                    rs.append(0.5 * (seg_r[i - 1] + seg_r[i]))
-
-            offs.append(len(xs))
-            rgbas.append(_color_to_rgba_u32(col, 242))
-            slens.append(eff_len)
+            flat_pts.extend(pts)
+            counts.append(n)
+            total_pts += n
+            offs.append(total_pts)
+            if col is not last_col and (type(col) is not tuple or col != last_col):
+                last_col = col
+                last_rgba = _color_to_rgba_u32(col, 242)
+            rgbas.append(last_rgba)
+            widths.append(bw)
             colors.append(col)
 
-        self.pts_x = np.ascontiguousarray(xs, dtype=np.float32)
-        self.pts_y = np.ascontiguousarray(ys, dtype=np.float32)
-        self.pts_r = np.ascontiguousarray(rs, dtype=np.float32)
-        self.prefix_len = np.ascontiguousarray(plens, dtype=np.float32)
+        num_strokes = len(counts)
+        self.num_strokes = num_strokes
+        self.colors = colors
+
+        if num_strokes == 0:
+            self.pts_x = np.empty(0, dtype=np.float32)
+            self.pts_y = np.empty(0, dtype=np.float32)
+            self.pts_r = np.empty(0, dtype=np.float32)
+            self.prefix_len = np.empty(0, dtype=np.float32)
+            self.stroke_off = np.zeros(1, dtype=np.uint32)
+            self.stroke_rgba = np.empty(0, dtype=np.uint32)
+            self.stroke_len = np.empty(0, dtype=np.float32)
+            self.stroke_cum_len = np.zeros(1, dtype=np.float32)
+            self.total_len = 0.0
+            return
+
+        if len(flat_pts[0]) == 2:
+            pts_arr = np.fromiter(
+                itertools.chain.from_iterable(flat_pts),
+                dtype=np.float64,
+                count=total_pts * 2,
+            ).reshape(total_pts, 2)
+        else:
+            pts_arr = np.asarray(flat_pts, dtype=np.float64)
+        pts_x64 = pts_arr[:, 0]
+        pts_y64 = pts_arr[:, 1]
+
+        offs_idx = np.asarray(offs, dtype=np.intp)
+        counts_arr = np.asarray(counts, dtype=np.intp)
+        start_idx = offs_idx[:-1]
+        end_idx = offs_idx[1:] - 1
+
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            dx = pts_x64[1:] - pts_x64[:-1]
+            dy = pts_y64[1:] - pts_y64[:-1]
+            seg = np.hypot(dx, dy)
+            if num_strokes > 1:
+                seg[offs_idx[1:-1] - 1] = 0.0
+
+            cum_seg = np.empty(total_pts, dtype=np.float64)
+            cum_seg[0] = 0.0
+            np.cumsum(seg, out=cum_seg[1:])
+            prefix_len64 = cum_seg - np.repeat(cum_seg[start_idx], counts_arr)
+
+            eff_len = np.maximum(1.0, prefix_len64[end_idx])
+
+            # Compute pressure-tapered half-width per segment, then average onto vertices
+            counts_seg = counts_arr.copy()
+            counts_seg[-1] -= 1
+            eff_per_seg = np.repeat(eff_len, counts_seg)
+            bw_per_seg = np.repeat(np.asarray(widths, dtype=np.float64), counts_seg)
+
+            t_along = (prefix_len64[:-1] + seg * 0.5) / eff_per_seg
+            t_c = np.clip(t_along, 0.05, 1.0)
+            seg_r = (
+                0.5
+                * bw_per_seg
+                * (0.68 + 0.42 * np.power(np.sin(t_c * np.pi), 0.35))
+                * (1.0 + 0.32 * np.maximum(0.0, dy / (seg + 1e-5)))
+            )
+
+            pts_r64 = np.empty(total_pts, dtype=np.float64)
+            if total_pts > 2:
+                pts_r64[1:-1] = 0.5 * (seg_r[:-1] + seg_r[1:])
+            pts_r64[start_idx] = seg_r[start_idx]
+            pts_r64[end_idx] = seg_r[end_idx - 1]
+
+        self.pts_x = np.ascontiguousarray(pts_x64, dtype=np.float32)
+        self.pts_y = np.ascontiguousarray(pts_y64, dtype=np.float32)
+        self.pts_r = np.ascontiguousarray(pts_r64, dtype=np.float32)
+        self.prefix_len = np.ascontiguousarray(prefix_len64, dtype=np.float32)
         self.stroke_off = np.ascontiguousarray(offs, dtype=np.uint32)
         self.stroke_rgba = np.ascontiguousarray(rgbas, dtype=np.uint32)
-        self.stroke_len = np.ascontiguousarray(slens, dtype=np.float32)
-        self.num_strokes = len(slens)
-        cum = np.empty(self.num_strokes + 1, dtype=np.float32)
+        self.stroke_len = np.ascontiguousarray(eff_len, dtype=np.float32)
+
+        cum = np.empty(num_strokes + 1, dtype=np.float32)
         cum[0] = np.float32(0.0)
-        acc_f32 = np.float32(0.0)
-        one_f32 = np.float32(1.0)
-        for s_idx in range(self.num_strokes):
-            sl = self.stroke_len[s_idx]
-            acc_f32 = np.float32(acc_f32 + (sl if sl > one_f32 else one_f32))
-            cum[s_idx + 1] = acc_f32
+        np.cumsum(np.maximum(self.stroke_len, np.float32(1.0)), dtype=np.float32, out=cum[1:])
         self.stroke_cum_len = cum
-        self.total_len = float(acc_f32)
-        self.colors = colors
+        self.total_len = float(cum[-1])
 
 
 _POLY_MODES = {
