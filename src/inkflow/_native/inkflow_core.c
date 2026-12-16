@@ -99,6 +99,11 @@ static inline float prng_normal(uint64_t *state) {
     return (u0 + u1 + u2 + u3 - 2.0f) * 1.7320508f;
 }
 
+static inline uint32_t div255_round(uint32_t x) {
+    uint32_t t = x + 128u;
+    return (t + (t >> 8)) >> 8;
+}
+
 static inline void blend_pixel_over(
     uint8_t *px,
     uint8_t sb,
@@ -983,6 +988,18 @@ static void sort_floats(float *arr, int32_t n) {
     }
 }
 
+typedef struct {
+    float y_min;
+    float y_max;
+    float x_at_ymin;
+    float inv_slope;
+} PolyEdge;
+
+static inline void add_cov_clamped(uint8_t *cell, uint32_t add) {
+    uint32_t v = (uint32_t)(*cell) + add;
+    *cell = (uint8_t)(v > 255u ? 255u : v);
+}
+
 INKFLOW_API void inkflow_fill_polygon_mask(
     uint8_t *dst_bgra,
     const uint8_t *paper_origin,
@@ -1026,12 +1043,61 @@ INKFLOW_API void inkflow_fill_polygon_mask(
     uint32_t eff_a = (uint32_t)((float)base_a * p + 0.5f);
     if (eff_a == 0u) return;
 
+    /* Precompute non-horizontal polygon edges once (thread-local stack buffer w/ heap fallback) */
+    PolyEdge stack_edges[256];
+    PolyEdge *edges = stack_edges;
+    if (n_verts > 256) {
+        edges = (PolyEdge *)malloc((size_t)n_verts * sizeof(PolyEdge));
+        if (!edges) return;
+    }
+
+    int32_t n_edges = 0;
+    for (int32_t i = 0, j = n_verts - 1; i < n_verts; j = i++) {
+        float yi = poly_y[i];
+        float yj = poly_y[j];
+        if (yi == yj) continue;
+        float xi = poly_x[i];
+        float xj = poly_x[j];
+        if (yi < yj) {
+            edges[n_edges].y_min = yi;
+            edges[n_edges].y_max = yj;
+            edges[n_edges].x_at_ymin = xi;
+            edges[n_edges].inv_slope = (xj - xi) / (yj - yi);
+        } else {
+            edges[n_edges].y_min = yj;
+            edges[n_edges].y_max = yi;
+            edges[n_edges].x_at_ymin = xj;
+            edges[n_edges].inv_slope = (xi - xj) / (yi - yj);
+        }
+        ++n_edges;
+    }
+
+    if (n_edges < 2) {
+        if (edges != stack_edges) free(edges);
+        mark_dirty_rect(dirty_bits, num_words, W, H, bx0, by0, bx1, by1);
+        return;
+    }
+
+    int32_t stack_active[256];
+    int32_t *active = stack_active;
+    if (n_edges > 256) {
+        active = (int32_t *)malloc((size_t)n_edges * sizeof(int32_t));
+        if (!active) {
+            if (edges != stack_edges) free(edges);
+            return;
+        }
+    }
+
     int32_t max_nodes = n_verts + 4;
     float stack_nodes[256];
     float *nodes = stack_nodes;
     if (max_nodes > 256) {
         nodes = (float *)malloc((size_t)max_nodes * sizeof(float));
-        if (!nodes) return;
+        if (!nodes) {
+            if (active != stack_active) free(active);
+            if (edges != stack_edges) free(edges);
+            return;
+        }
     }
 
     /* 4x vertical supersampling per scanline for clean anti-aliased polygon edges */
@@ -1043,24 +1109,69 @@ INKFLOW_API void inkflow_fill_polygon_mask(
         cov_row = (uint8_t *)malloc((size_t)bw);
         if (!cov_row) {
             if (nodes != stack_nodes) free(nodes);
+            if (active != stack_active) free(active);
+            if (edges != stack_edges) free(edges);
             return;
         }
     }
 
+    /* Loop-invariant blend parameters */
+    uint32_t inv_eff_a = 255u - eff_a;
+    uint32_t sb_u = (uint32_t)sb;
+    uint32_t sg_u = (uint32_t)sg;
+    uint32_t sr_u = (uint32_t)sr;
+    uint32_t sb_eff_a = sb_u * eff_a;
+    uint32_t sg_eff_a = sg_u * eff_a;
+    uint32_t sr_eff_a = sr_u * eff_a;
+
+    uint8_t mul_lut_b[256];
+    uint8_t mul_lut_g[256];
+    uint8_t mul_lut_r[256];
+    if (mode == 1u) {
+        if (eff_a == 255u) {
+            for (uint32_t d = 0u; d < 256u; ++d) {
+                mul_lut_b[d] = (uint8_t)div255_round(d * sb_u);
+                mul_lut_g[d] = (uint8_t)div255_round(d * sg_u);
+                mul_lut_r[d] = (uint8_t)div255_round(d * sr_u);
+            }
+        } else {
+            for (uint32_t d = 0u; d < 256u; ++d) {
+                uint32_t mb = div255_round(d * sb_u);
+                uint32_t mg = div255_round(d * sg_u);
+                uint32_t mr = div255_round(d * sr_u);
+                mul_lut_b[d] = (uint8_t)div255_round(d * inv_eff_a + mb * eff_a);
+                mul_lut_g[d] = (uint8_t)div255_round(d * inv_eff_a + mg * eff_a);
+                mul_lut_r[d] = (uint8_t)div255_round(d * inv_eff_a + mr * eff_a);
+            }
+        }
+    }
+
+    memset(cov_row, 0, (size_t)bw);
     static const float sub_y[4] = { 0.125f, 0.375f, 0.625f, 0.875f };
+    float fbx0 = (float)bx0;
+    float fbx1 = (float)bx1;
 
     for (int32_t y = by0; y < by1; ++y) {
-        memset(cov_row, 0, (size_t)bw);
+        float row_y_lo = (float)y + 0.125f;
+        float row_y_hi = (float)y + 0.875f;
+        int32_t n_active = 0;
+        for (int32_t ei = 0; ei < n_edges; ++ei) {
+            if (edges[ei].y_min < row_y_hi && edges[ei].y_max >= row_y_lo) {
+                active[n_active++] = ei;
+            }
+        }
+        if (n_active < 2) continue;
+
+        int32_t row_lx0 = bw;
+        int32_t row_lx1 = 0;
+
         for (int32_t s = 0; s < 4; ++s) {
             float fy = (float)y + sub_y[s];
             int32_t n_int = 0;
-            for (int32_t i = 0, j = n_verts - 1; i < n_verts; j = i++) {
-                float yi = poly_y[i];
-                float yj = poly_y[j];
-                if ((yi < fy && yj >= fy) || (yj < fy && yi >= fy)) {
-                    float xi = poly_x[i];
-                    float xj = poly_x[j];
-                    float ix = xi + (fy - yi) / (yj - yi) * (xj - xi);
+            for (int32_t ai = 0; ai < n_active; ++ai) {
+                const PolyEdge *e = &edges[active[ai]];
+                if (e->y_min < fy && fy <= e->y_max) {
+                    float ix = e->x_at_ymin + (fy - e->y_min) * e->inv_slope;
                     if (n_int < max_nodes) {
                         nodes[n_int++] = ix;
                     }
@@ -1069,56 +1180,176 @@ INKFLOW_API void inkflow_fill_polygon_mask(
             if (n_int < 2) continue;
             sort_floats(nodes, n_int);
             for (int32_t k = 0; k + 1 < n_int; k += 2) {
-                float x_left = nodes[k];
-                float x_right = nodes[k + 1];
-                if (x_right <= (float)bx0 || x_left >= (float)bx1) continue;
-                int32_t ix0 = clampi((int32_t)floorf(x_left), bx0, bx1);
-                int32_t ix1 = clampi((int32_t)ceilf(x_right), bx0, bx1);
-                for (int32_t x = ix0; x < ix1; ++x) {
-                    float f0 = (float)x;
-                    float f1 = f0 + 1.0f;
-                    float ov = (x_right < f1 ? x_right : f1) - (x_left > f0 ? x_left : f0);
+                float xl = nodes[k];
+                float xr = nodes[k + 1];
+                if (xl < fbx0) xl = fbx0;
+                if (xr > fbx1) xr = fbx1;
+                if (xr <= xl) continue;
+
+                int32_t ix0 = clampi((int32_t)floorf(xl), bx0, bx1 - 1);
+                int32_t ix1 = clampi((int32_t)ceilf(xr), ix0 + 1, bx1);
+
+                int32_t lx0 = ix0 - bx0;
+                int32_t lx1 = ix1 - bx0;
+                if (lx0 < row_lx0) row_lx0 = lx0;
+                if (lx1 > row_lx1) row_lx1 = lx1;
+
+                if (ix0 == ix1 - 1) {
+                    float ov = xr - xl;
                     if (ov > 0.0f) {
                         uint32_t add = (uint32_t)(ov * 63.75f + 0.5f);
-                        uint32_t v = (uint32_t)cov_row[x - bx0] + add;
-                        cov_row[x - bx0] = (uint8_t)(v > 255u ? 255u : v);
+                        add_cov_clamped(&cov_row[lx0], add);
+                    }
+                } else {
+                    int32_t full_x0 = (xl > (float)ix0) ? (ix0 + 1) : ix0;
+                    int32_t full_x1 = (xr < (float)ix1) ? (ix1 - 1) : ix1;
+
+                    if (full_x0 > ix0) {
+                        float ov = (float)full_x0 - xl;
+                        if (ov > 0.0f) {
+                            uint32_t add = (uint32_t)(ov * 63.75f + 0.5f);
+                            add_cov_clamped(&cov_row[lx0], add);
+                        }
+                    }
+
+                    int32_t run_lx0 = full_x0 - bx0;
+                    int32_t run_lx1 = full_x1 - bx0;
+                    for (int32_t lx = run_lx0; lx < run_lx1; ++lx) {
+                        uint32_t v = (uint32_t)cov_row[lx] + 64u;
+                        cov_row[lx] = (uint8_t)(v > 255u ? 255u : v);
+                    }
+
+                    if (full_x1 < ix1) {
+                        float ov = xr - (float)full_x1;
+                        if (ov > 0.0f) {
+                            uint32_t add = (uint32_t)(ov * 63.75f + 0.5f);
+                            add_cov_clamped(&cov_row[full_x1 - bx0], add);
+                        }
                     }
                 }
             }
         }
 
-        uint8_t *drow = dst_bgra + (size_t)y * stride;
-        const uint8_t *prow = paper_origin ? (paper_origin + (size_t)y * stride) : NULL;
-        for (int32_t lx = 0; lx < bw; ++lx) {
-            uint32_t cov = cov_row[lx];
-            if (cov == 0u) continue;
-            uint32_t a = (cov * eff_a + 127u) / 255u;
-            if (a == 0u) continue;
-            int32_t x = bx0 + lx;
-            uint8_t *dp = drow + (size_t)x * 4u;
+        if (row_lx0 >= row_lx1) continue;
 
-            if (mode == 0u) {
-                /* MODE_PAPER_COPY: blend original rag paper back over dst */
-                const uint8_t *pp = prow + (size_t)x * 4u;
-                blend_pixel_over(dp, pp[0], pp[1], pp[2], a);
-            } else if (mode == 1u) {
-                /* MODE_MULTIPLY */
-                uint32_t inv_a = 255u - a;
-                uint32_t mb = (dp[0] * (uint32_t)sb + 127u) / 255u;
-                uint32_t mg = (dp[1] * (uint32_t)sg + 127u) / 255u;
-                uint32_t mr = (dp[2] * (uint32_t)sr + 127u) / 255u;
-                dp[0] = (uint8_t)((dp[0] * inv_a + mb * a + 127u) / 255u);
-                dp[1] = (uint8_t)((dp[1] * inv_a + mg * a + 127u) / 255u);
-                dp[2] = (uint8_t)((dp[2] * inv_a + mr * a + 127u) / 255u);
+        uint8_t *drow = dst_bgra + (size_t)y * stride + (size_t)bx0 * 4u;
+
+        if (mode == 0u) {
+            /* MODE_PAPER_COPY: blend original rag paper back over dst */
+            const uint8_t *prow = paper_origin + (size_t)y * stride + (size_t)bx0 * 4u;
+            if (eff_a == 255u) {
+                for (int32_t lx = row_lx0; lx < row_lx1; ++lx) {
+                    uint32_t cov = cov_row[lx];
+                    if (cov == 0u) continue;
+                    uint8_t *dp = drow + (size_t)lx * 4u;
+                    const uint8_t *pp = prow + (size_t)lx * 4u;
+                    if (cov == 255u) {
+                        dp[0] = pp[0];
+                        dp[1] = pp[1];
+                        dp[2] = pp[2];
+                        dp[3] = 255u;
+                    } else {
+                        uint32_t inv_a = 255u - cov;
+                        dp[0] = (uint8_t)div255_round(dp[0] * inv_a + (uint32_t)pp[0] * cov);
+                        dp[1] = (uint8_t)div255_round(dp[1] * inv_a + (uint32_t)pp[1] * cov);
+                        dp[2] = (uint8_t)div255_round(dp[2] * inv_a + (uint32_t)pp[2] * cov);
+                        dp[3] = 255u;
+                    }
+                }
             } else {
-                /* MODE_ALPHA_OVER */
-                blend_pixel_over(dp, sb, sg, sr, a);
+                for (int32_t lx = row_lx0; lx < row_lx1; ++lx) {
+                    uint32_t cov = cov_row[lx];
+                    if (cov == 0u) continue;
+                    uint8_t *dp = drow + (size_t)lx * 4u;
+                    const uint8_t *pp = prow + (size_t)lx * 4u;
+                    if (cov == 255u) {
+                        dp[0] = (uint8_t)div255_round(dp[0] * inv_eff_a + (uint32_t)pp[0] * eff_a);
+                        dp[1] = (uint8_t)div255_round(dp[1] * inv_eff_a + (uint32_t)pp[1] * eff_a);
+                        dp[2] = (uint8_t)div255_round(dp[2] * inv_eff_a + (uint32_t)pp[2] * eff_a);
+                        dp[3] = 255u;
+                    } else {
+                        uint32_t a = div255_round(cov * eff_a);
+                        if (a == 0u) continue;
+                        uint32_t inv_a = 255u - a;
+                        dp[0] = (uint8_t)div255_round(dp[0] * inv_a + (uint32_t)pp[0] * a);
+                        dp[1] = (uint8_t)div255_round(dp[1] * inv_a + (uint32_t)pp[1] * a);
+                        dp[2] = (uint8_t)div255_round(dp[2] * inv_a + (uint32_t)pp[2] * a);
+                        dp[3] = 255u;
+                    }
+                }
+            }
+        } else if (mode == 1u) {
+            /* MODE_MULTIPLY: leave dp[3] untouched */
+            for (int32_t lx = row_lx0; lx < row_lx1; ++lx) {
+                uint32_t cov = cov_row[lx];
+                if (cov == 0u) continue;
+                uint8_t *dp = drow + (size_t)lx * 4u;
+                if (cov == 255u) {
+                    dp[0] = mul_lut_b[dp[0]];
+                    dp[1] = mul_lut_g[dp[1]];
+                    dp[2] = mul_lut_r[dp[2]];
+                } else {
+                    uint32_t a = (eff_a == 255u) ? cov : div255_round(cov * eff_a);
+                    if (a == 0u) continue;
+                    uint32_t inv_a = 255u - a;
+                    uint32_t mb = div255_round((uint32_t)dp[0] * sb_u);
+                    uint32_t mg = div255_round((uint32_t)dp[1] * sg_u);
+                    uint32_t mr = div255_round((uint32_t)dp[2] * sr_u);
+                    dp[0] = (uint8_t)div255_round((uint32_t)dp[0] * inv_a + mb * a);
+                    dp[1] = (uint8_t)div255_round((uint32_t)dp[1] * inv_a + mg * a);
+                    dp[2] = (uint8_t)div255_round((uint32_t)dp[2] * inv_a + mr * a);
+                }
+            }
+        } else {
+            /* MODE_ALPHA_OVER */
+            if (eff_a == 255u) {
+                for (int32_t lx = row_lx0; lx < row_lx1; ++lx) {
+                    uint32_t cov = cov_row[lx];
+                    if (cov == 0u) continue;
+                    uint8_t *dp = drow + (size_t)lx * 4u;
+                    if (cov == 255u) {
+                        dp[0] = sb;
+                        dp[1] = sg;
+                        dp[2] = sr;
+                        dp[3] = 255u;
+                    } else {
+                        uint32_t inv_a = 255u - cov;
+                        dp[0] = (uint8_t)div255_round(dp[0] * inv_a + sb_u * cov);
+                        dp[1] = (uint8_t)div255_round(dp[1] * inv_a + sg_u * cov);
+                        dp[2] = (uint8_t)div255_round(dp[2] * inv_a + sr_u * cov);
+                        dp[3] = 255u;
+                    }
+                }
+            } else {
+                for (int32_t lx = row_lx0; lx < row_lx1; ++lx) {
+                    uint32_t cov = cov_row[lx];
+                    if (cov == 0u) continue;
+                    uint8_t *dp = drow + (size_t)lx * 4u;
+                    if (cov == 255u) {
+                        dp[0] = (uint8_t)div255_round(dp[0] * inv_eff_a + sb_eff_a);
+                        dp[1] = (uint8_t)div255_round(dp[1] * inv_eff_a + sg_eff_a);
+                        dp[2] = (uint8_t)div255_round(dp[2] * inv_eff_a + sr_eff_a);
+                        dp[3] = 255u;
+                    } else {
+                        uint32_t a = div255_round(cov * eff_a);
+                        if (a == 0u) continue;
+                        uint32_t inv_a = 255u - a;
+                        dp[0] = (uint8_t)div255_round(dp[0] * inv_a + sb_u * a);
+                        dp[1] = (uint8_t)div255_round(dp[1] * inv_a + sg_u * a);
+                        dp[2] = (uint8_t)div255_round(dp[2] * inv_a + sr_u * a);
+                        dp[3] = 255u;
+                    }
+                }
             }
         }
+
+        memset(cov_row + row_lx0, 0, (size_t)(row_lx1 - row_lx0));
     }
 
     if (cov_row != stack_cov) free(cov_row);
     if (nodes != stack_nodes) free(nodes);
+    if (active != stack_active) free(active);
+    if (edges != stack_edges) free(edges);
     mark_dirty_rect(dirty_bits, num_words, W, H, bx0, by0, bx1, by1);
 }
 
