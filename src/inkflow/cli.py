@@ -8,10 +8,21 @@ import time
 from pathlib import Path
 from typing import Optional, Sequence
 
+import numpy as np
+
 from .palette import COLOR_MAP, HL_YELLOW, INK
 from .mathjax import build_mathjax_strokes, measure_mathjax_bbox
+from .native_backend import create_notebook_paper_native, native_available
 from .surface import create_notebook_paper_surface
 from .scene import IncrementalWhiteboardScene, schedule_sequential
+
+
+def _create_paper(W: int, H: int, ruled: bool = True) -> np.ndarray:
+    """Create a notebook paper BGRA buffer using the native C11 generator when available."""
+    if native_available():
+        return create_notebook_paper_native(W, H, ruled=ruled)
+    _, paper = create_notebook_paper_surface(W, H, ruled=ruled)
+    return paper
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
@@ -27,7 +38,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    _, paper = create_notebook_paper_surface(W, H, ruled=not args.plain)
+    paper = _create_paper(W, H, ruled=not args.plain)
 
     raw_items = []
     if args.highlight:
@@ -51,7 +62,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     W, H = args.width, args.height
     n_frames = args.frames
     t0 = time.perf_counter()
-    _, paper = create_notebook_paper_surface(W, H, ruled=True)
+    paper = _create_paper(W, H, ruled=True)
     t_paper = (time.perf_counter() - t0) * 1000
 
     eq, eq_w, _ = build_mathjax_strokes(

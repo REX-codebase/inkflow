@@ -1442,6 +1442,104 @@ class TestInkFlowEngine(unittest.TestCase):
             f"20 diagonal strokes ({ms_diag:.3f} ms/f) exceeded 1.5x of horizontal ({ms_horiz:.3f} ms/f)",
         )
 
+    def test_create_notebook_paper_surface_memory_guard(self):
+        import gc
+        import tracemalloc
+
+        W, H = 1920, 1080
+        out_bytes = W * H * 4
+        # Warm up once before measuring peak allocations
+        create_notebook_paper_surface(W, H, ruled=True, seed=42)
+        gc.collect()
+        tracemalloc.start()
+        try:
+            surf, buf = create_notebook_paper_surface(W, H, ruled=True, seed=42)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(buf.nbytes, out_bytes)
+        self.assertLess(
+            peak,
+            4.0 * out_bytes,
+            f"Peak tracemalloc memory ({peak / 1e6:.2f} MB, {peak / out_bytes:.2f}x) exceeded 4.0x output buffer ({out_bytes / 1e6:.2f} MB)",
+        )
+        del surf, buf
+
+    def test_create_notebook_paper_surface_parity_and_determinism(self):
+        import cairo
+        from inkflow import create_notebook_paper_native, native_available
+
+        self.assertTrue(native_available())
+        W, H = 640, 360
+        for ruled in (True, False):
+            surf1, buf1 = create_notebook_paper_surface(W, H, ruled=ruled, seed=42)
+            surf2, buf2 = create_notebook_paper_surface(W, H, ruled=ruled, seed=42)
+
+            self.assertIsInstance(surf1, cairo.ImageSurface)
+            self.assertIsInstance(buf1, np.ndarray)
+            self.assertEqual(buf1.shape, (H, W, 4))
+            self.assertEqual(buf1.dtype, np.uint8)
+            self.assertTrue(buf1.flags["C_CONTIGUOUS"])
+            self.assertTrue(np.all(buf1[:, :, 3] == 255))
+            self.assertTrue(np.array_equal(buf1, buf2))
+
+            surf_view = np.frombuffer(surf1.get_data(), dtype=np.uint8).reshape(H, W, 4)
+            self.assertTrue(np.array_equal(buf1, surf_view))
+
+            native_buf = create_notebook_paper_native(W, H, ruled=ruled, seed=42)
+            for c in range(3):
+                mean_diff = abs(
+                    float(buf1[:, :, c].astype(np.float32).mean())
+                    - float(native_buf[:, :, c].astype(np.float32).mean())
+                )
+                self.assertLess(
+                    mean_diff,
+                    1.0,
+                    f"ruled={ruled} channel {c} mean diff {mean_diff:.4f} >= 1.0 vs native",
+                )
+
+    def test_cli_paper_native_dispatch_and_fallback(self):
+        from unittest.mock import patch
+        import inkflow.cli as cli_mod
+
+        W, H = 200, 120
+        dummy_paper = np.full((H, W, 4), 240, dtype=np.uint8)
+        dummy_paper[:, :, 3] = 255
+
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = os.path.join(tmp, "dispatch.png")
+
+            # Native available -> both render and benchmark call create_notebook_paper_native
+            with patch.object(cli_mod, "native_available", return_value=True), \
+                 patch.object(cli_mod, "create_notebook_paper_native", return_value=dummy_paper) as mock_native, \
+                 patch.object(cli_mod, "create_notebook_paper_surface", return_value=(None, dummy_paper)) as mock_surface:
+                rc_render = cli_main(["render", "x + y", "-o", png_path, "--width", str(W), "--height", str(H), "--plain"])
+                self.assertEqual(rc_render, 0)
+                mock_native.assert_called_once_with(W, H, ruled=False)
+                mock_surface.assert_not_called()
+
+                mock_native.reset_mock()
+                rc_bench = cli_main(["benchmark", "--width", str(W), "--height", str(H), "--frames", "2"])
+                self.assertEqual(rc_bench, 0)
+                mock_native.assert_called_once_with(W, H, ruled=True)
+                mock_surface.assert_not_called()
+
+            # Native unavailable -> both render and benchmark fall back to create_notebook_paper_surface
+            with patch.object(cli_mod, "native_available", return_value=False), \
+                 patch.object(cli_mod, "create_notebook_paper_native", return_value=dummy_paper) as mock_native, \
+                 patch.object(cli_mod, "create_notebook_paper_surface", return_value=(None, dummy_paper)) as mock_surface:
+                rc_render = cli_main(["render", "x + y", "-o", png_path, "--width", str(W), "--height", str(H)])
+                self.assertEqual(rc_render, 0)
+                mock_surface.assert_called_once_with(W, H, ruled=True)
+                mock_native.assert_not_called()
+
+                mock_surface.reset_mock()
+                rc_bench = cli_main(["benchmark", "--width", str(W), "--height", str(H), "--frames", "2"])
+                self.assertEqual(rc_bench, 0)
+                mock_surface.assert_called_once_with(W, H, ruled=True)
+                mock_native.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

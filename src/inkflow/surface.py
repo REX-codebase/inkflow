@@ -27,17 +27,48 @@ def create_notebook_paper_surface(
 ) -> Tuple[cairo.ImageSurface, np.ndarray]:
     """Warm rag-paper grain (#F4F1E8) with editorial vignette and resolution-scaled notebook ruling."""
     rng = np.random.default_rng(seed)
-    base = np.zeros((H, W, 4), dtype=np.uint8)
-    grain = rng.normal(0.0, 2.2, (H, W, 1))
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    nx = (xx - W * 0.5) / max(1.0, W * 0.5)
-    ny = (yy - H * 0.5) / max(1.0, H * 0.5)
-    vig = 1.0 - 0.055 * np.clip(nx * nx + ny * ny, 0.0, 2.0)
+    base = np.empty((H, W, 4), dtype=np.uint8)
 
-    base[:, :, 0] = np.clip((232.0 + grain[:, :, 0]) * vig, 0, 255).astype(np.uint8)
-    base[:, :, 1] = np.clip((241.0 + grain[:, :, 0]) * vig, 0, 255).astype(np.uint8)
-    base[:, :, 2] = np.clip((244.0 + grain[:, :, 0]) * vig, 0, 255).astype(np.uint8)
-    base[:, :, 3] = 255
+    half_w = np.float32(W * 0.5)
+    half_h = np.float32(H * 0.5)
+    nx = ((np.arange(W, dtype=np.float32) - half_w) / np.float32(max(1.0, W * 0.5))).reshape(1, W)
+    ny = ((np.arange(H, dtype=np.float32) - half_h) / np.float32(max(1.0, H * 0.5))).reshape(H, 1)
+    nx_vig = np.float32(1.0) - np.float32(0.055) * (nx * nx)
+    ny_vig = np.float32(-0.055) * (ny * ny)
+
+    chunk_h = max(1, min(H, 64))
+    grain_chunk = np.empty((chunk_h, W), dtype=np.float32)
+    vig_chunk = np.empty((chunk_h, W), dtype=np.float32)
+    scratch = np.empty((chunk_h, W), dtype=np.float32)
+    u8_ch = (
+        np.empty((chunk_h, W), dtype=np.uint8),
+        np.empty((chunk_h, W), dtype=np.uint8),
+        np.empty((chunk_h, W), dtype=np.uint8),
+    )
+    u8_alpha = np.full((chunk_h, W), 255, dtype=np.uint8)
+    channel_levels = (
+        (0, np.float32(232.0)),
+        (1, np.float32(241.0)),
+        (2, np.float32(244.0)),
+    )
+    zero_f32 = np.float32(0.0)
+    max_f32 = np.float32(255.0)
+    sigma_f32 = np.float32(2.2)
+    for row0 in range(0, H, chunk_h):
+        row1 = min(H, row0 + chunk_h)
+        h = row1 - row0
+        g_chunk = grain_chunk[:h]
+        rng.standard_normal(dtype=np.float32, out=g_chunk)
+        g_chunk *= sigma_f32
+        buf = scratch[:h]
+        v_chunk = vig_chunk[:h]
+        np.add(nx_vig, ny_vig[row0:row1], out=v_chunk)
+        for c, level in channel_levels:
+            np.add(g_chunk, level, out=buf)
+            buf *= v_chunk
+            np.clip(buf, zero_f32, max_f32, out=buf)
+            cv2.convertScaleAbs(buf, dst=u8_ch[c][:h])
+        cv2.merge((u8_ch[0][:h], u8_ch[1][:h], u8_ch[2][:h], u8_alpha[:h]), dst=base[row0:row1])
 
     surf = cairo.ImageSurface.create_for_data(base, cairo.FORMAT_ARGB32, W, H, W * 4)
     if ruled:
@@ -54,7 +85,7 @@ def create_notebook_paper_surface(
         for y in range(y0, H - bot_pad, step):
             ctx.move_to(0, y)
             ctx.line_to(W, y)
-            ctx.stroke()
+        ctx.stroke()
         ctx.set_source_rgba(0.80, 0.26, 0.26, 0.14)
         ctx.set_line_width(max(1.0, 1.6 * scale))
         ctx.move_to(mx, 0)
