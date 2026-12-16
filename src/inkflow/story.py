@@ -16,13 +16,13 @@ import numpy as np
 from ._ffmpeg import build_ffmpeg_command, validate_local_output_path
 from .doodles import build_doodle_strokes, build_stamp_strokes, build_sticky_note_items
 from .geometry import add_hand_wobble, curved_arrow_strokes, hand_box_strokes, hand_line_stroke, hand_underline_strokes
-from .glyphs import build_handwriting_strokes, measure_line_width
+from .glyphs import build_handwriting_strokes, build_handwriting_word_chunks, measure_line_width
 from .layout import _smoothstep, _wrap_text_lines
 from .palette import CRIMSON, HL_BLUE, HL_GREEN, HL_PINK, HL_YELLOW, INK, ROYAL, SEPIA, TEAL
 from .native_backend import create_notebook_paper_native, native_available
 from .surface import create_notebook_paper_surface
 from .papermap import PaperMap3D, build_arc_3d_items, build_map_pin_items, build_popup_landmark_items
-from .scene import IncrementalWhiteboardScene, _strokes_total_px
+from .scene import CadenceProfile, IncrementalWhiteboardScene, _resolve_pause_seconds, _strokes_total_px, resolve_cadence
 from .voice import (
     VoiceProfile,
     VoiceSegment,
@@ -353,6 +353,7 @@ class StoryCanvas:
         active_camera: bool = True,
         seed: int = 42,
         backend: str = "auto",
+        cadence: Union[str, CadenceProfile] = "natural",
     ) -> None:
         self.width = int(width)
         self.height = int(height)
@@ -360,6 +361,7 @@ class StoryCanvas:
         self.active_camera = active_camera
         self.seed = int(seed)
         self.backend = backend
+        self.cadence = resolve_cadence(cadence)
         self._seed_ctr = seed * 100 + 13
         self.voice_service = resolve_voice_service(voice)
         self._voice_tmp = Path(tempfile.mkdtemp(prefix="inkflow_voice_"))
@@ -373,16 +375,7 @@ class StoryCanvas:
         self._seed_ctr += 17
         return self._seed_ctr
 
-    def _push_items(self, items: Sequence[RawItem], focus: Point, zoom: float = 1.0, speed_px: float = 520.0, hold_s: float = 0.0) -> None:
-        timed: List[Tuple[str, Any, float]] = []
-        for kind, payload in items:
-            if kind == "strokes":
-                dur = max(0.24, _strokes_total_px(payload) / speed_px)
-            elif kind == "poly":
-                dur = 0.16
-            else:
-                dur = 0.22
-            timed.append((kind, payload, dur))
+    def _push_timed_items(self, timed: List[Tuple[str, Any, float]], focus: Point, zoom: float = 1.0, hold_s: float = 0.0) -> None:
         if self._active_voice_beat is not None:
             self._active_voice_beat.items.extend(timed)
             self._active_voice_beat.focus_cx = focus[0]
@@ -391,6 +384,24 @@ class StoryCanvas:
                 self._active_voice_beat.zoom = zoom
         else:
             self._beats.append(_StoryBeat(focus_cx=focus[0], focus_cy=focus[1], zoom=zoom, items=timed, hold_s=hold_s))
+
+    def _push_items(self, items: Sequence[RawItem], focus: Point, zoom: float = 1.0, speed_px: float = 520.0, hold_s: float = 0.0) -> None:
+        eff_speed = self.cadence.graphic_px_per_sec(speed_px)
+        timed: List[Tuple[str, Any, float]] = []
+        for kind, payload in items:
+            if kind == "pause":
+                dur = _resolve_pause_seconds(payload, self.cadence)
+                if dur > 0.0:
+                    timed.append((kind, payload, dur))
+                continue
+            if kind == "strokes":
+                dur = max(0.24, _strokes_total_px(payload) / eff_speed)
+            elif kind == "poly":
+                dur = 0.16
+            else:
+                dur = 0.22
+            timed.append((kind, payload, dur))
+        self._push_timed_items(timed, focus=focus, zoom=zoom, hold_s=hold_s)
 
     @contextlib.contextmanager
     def voiceover(
@@ -426,12 +437,35 @@ class StoryCanvas:
     def title(self, text: str, subtitle: Optional[str] = None, y: float = 54.0, color: Color = ROYAL) -> None:
         sd = self._next_seed()
         x0 = 110.0
-        st = build_handwriting_strokes(text, x=x0, y=y, size=48.0, color=color, width=3.4, seed=sd)
+        timed: List[Tuple[str, Any, float]] = []
+        title_speed = self.cadence.text_px_per_sec(48.0)
+        for chunk_kind, chunk_payload, _ in build_handwriting_word_chunks(
+            text, x=x0, y=y, size=48.0, color=color, width=3.4, seed=sd
+        ):
+            if chunk_kind == "pause":
+                p_dur = _resolve_pause_seconds(chunk_payload, self.cadence)
+                if p_dur > 0.0:
+                    timed.append(("pause", chunk_payload, p_dur))
+            else:
+                timed.append(("strokes", chunk_payload, max(0.04, _strokes_total_px(chunk_payload) / title_speed)))
         tw = measure_line_width(text, size=48.0)
-        st.extend(hand_underline_strokes(x0, x0 + tw, y + 54.0, color=CRIMSON, width=2.8, double=True, seed=sd + 1))
+        ul = hand_underline_strokes(x0, x0 + tw, y + 54.0, color=CRIMSON, width=2.8, double=True, seed=sd + 1)
+        timed.append(("strokes", ul, max(0.18, _strokes_total_px(ul) / self.cadence.graphic_px_per_sec(620.0))))
         if subtitle:
-            st.extend(build_handwriting_strokes(subtitle, x=x0, y=y + 68.0, size=24.0, color=SEPIA, width=2.0, seed=sd + 2))
-        self._push_items([("strokes", st)], focus=(x0 + tw * 0.45, y + 40.0), zoom=1.0, speed_px=620.0)
+            line_pause_s = self.cadence.pause_duration("line")
+            if line_pause_s > 0.0:
+                timed.append(("pause", {"kind": "line", "count": 1}, line_pause_s))
+            sub_speed = self.cadence.text_px_per_sec(24.0)
+            for chunk_kind, chunk_payload, _ in build_handwriting_word_chunks(
+                subtitle, x=x0, y=y + 68.0, size=24.0, color=SEPIA, width=2.0, seed=sd + 2
+            ):
+                if chunk_kind == "pause":
+                    p_dur = _resolve_pause_seconds(chunk_payload, self.cadence)
+                    if p_dur > 0.0:
+                        timed.append(("pause", chunk_payload, p_dur))
+                else:
+                    timed.append(("strokes", chunk_payload, max(0.04, _strokes_total_px(chunk_payload) / sub_speed)))
+        self._push_timed_items(timed, focus=(x0 + tw * 0.45, y + 40.0), zoom=1.0)
 
     def map3d(
         self,
@@ -538,7 +572,13 @@ class StoryCanvas:
             prev_z, prev_fx, prev_fy = target_z, target_fx, target_fy
 
             beat_t0 = cur_t
-            raw_draw_s = sum(d for _, _, d in beat.items) + max(0, len(beat.items) - 1) * 0.05
+            n_items = len(beat.items)
+            raw_gaps = sum(
+                0.05
+                for idx in range(max(0, n_items - 1))
+                if beat.items[idx][0] != "pause" and beat.items[idx + 1][0] != "pause"
+            )
+            raw_draw_s = sum(d for _, _, d in beat.items) + raw_gaps
             if beat.voice_seg is not None:
                 voice_track.add(beat_t0, beat.voice_seg.wav_path)
                 target_dur = max(beat.voice_seg.duration_s, 0.6)
@@ -546,15 +586,22 @@ class StoryCanvas:
                 draw_budget = min(max(raw_draw_s * 1.15, target_dur * 0.55), target_dur * 0.75)
                 scale_t = draw_budget / raw_draw_s if raw_draw_s > 1e-6 else 1.0
                 t_local = beat_t0 + 0.25
-                for kind, payload, d in beat.items:
-                    sd = max(0.20, d * scale_t)
-                    abs_items.append((kind, payload, t_local, t_local + sd))
-                    t_local += sd + 0.08
+                for idx, (kind, payload, d) in enumerate(beat.items):
+                    if kind == "pause":
+                        sd = max(0.02, d * scale_t)
+                        abs_items.append((kind, payload, t_local, t_local + sd))
+                        t_local += sd
+                    else:
+                        sd = max(0.04 if n_items > 1 else 0.20, d * scale_t)
+                        abs_items.append((kind, payload, t_local, t_local + sd))
+                        next_is_pause = (idx + 1 < n_items and beat.items[idx + 1][0] == "pause")
+                        t_local += sd + (0.0 if next_is_pause else 0.08)
                 cur_t = beat_t0 + target_dur + 0.55
             else:
-                for kind, payload, d in beat.items:
+                for idx, (kind, payload, d) in enumerate(beat.items):
                     abs_items.append((kind, payload, cur_t, cur_t + d))
-                    cur_t += d + 0.05
+                    next_is_pause = (idx + 1 < n_items and beat.items[idx + 1][0] == "pause")
+                    cur_t += d + (0.0 if (kind == "pause" or next_is_pause) else 0.05)
                 cur_t += max(0.10, beat.hold_s)
 
         total_dur = max(1.0, cur_t + 0.25)

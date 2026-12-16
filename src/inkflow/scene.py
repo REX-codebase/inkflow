@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import cairo
 import cv2
@@ -22,6 +23,145 @@ from .surface import (
 )
 
 ScheduledItem = Tuple[str, Any, float, float]
+
+
+@dataclass(frozen=True)
+class CadenceProfile:
+    """Shared writing-cadence and pause timing configuration across InkFlow canvases.
+
+    Controls font-size-normalized handwriting/math writing speeds, graphic speed
+    multipliers (so arrows, loops, doodles, and stamps stay responsive), and
+    natural pen pauses at word, punctuation, and line boundaries.
+    """
+
+    name: str = "natural"
+    chars_per_sec: float = 2.8
+    px_per_char_at_unit_size: float = 1.625
+    reference_font_size: float = 26.0
+    fixed_glyph_px_per_sec: Optional[float] = None
+    word_pause_s: float = 0.10
+    clause_pause_s: float = 0.16
+    sentence_pause_s: float = 0.26
+    line_pause_s: float = 0.24
+    gap_sec: float = 0.04
+    hl_px_per_sec: float = 800.0
+    graphic_speed_mult: float = 1.0
+    poly_sec: float = 0.18
+    art_sec: float = 3.5
+
+    def text_px_per_sec(self, font_size: Optional[float] = None) -> float:
+        """Compute font-size-normalized pen speed (px/s) for handwriting and math."""
+        if self.fixed_glyph_px_per_sec is not None:
+            return max(1.0, float(self.fixed_glyph_px_per_sec))
+        sz = float(font_size) if (font_size is not None and font_size > 0.0) else self.reference_font_size
+        return max(1.0, self.chars_per_sec * self.px_per_char_at_unit_size * sz)
+
+    def graphic_px_per_sec(self, base_px_per_sec: float) -> float:
+        """Compute speed (px/s) for non-text graphics (arrows, loops, underlines, doodles)."""
+        return max(1.0, float(base_px_per_sec) * self.graphic_speed_mult)
+
+    def pause_duration(self, kind: str, count: int = 1) -> float:
+        """Resolve a symbolic pause kind ('word', 'clause', 'sentence', 'line') to seconds."""
+        k = kind.lower()
+        n = max(1, int(count))
+        if k == "word":
+            if self.word_pause_s <= 0.0:
+                return 0.0
+            # Scale gently for wide multi-space runs without stalling awkwardly.
+            return self.word_pause_s * (1.0 + 0.20 * min(n - 1, 4))
+        if k == "clause":
+            return max(0.0, self.clause_pause_s)
+        if k == "sentence":
+            return max(0.0, self.sentence_pause_s)
+        if k == "line":
+            return max(0.0, self.line_pause_s * n)
+        return 0.0
+
+    @classmethod
+    def from_preset(cls, preset: Union[str, "CadenceProfile"]) -> "CadenceProfile":
+        """Return a ``CadenceProfile`` from a preset name or pass through an existing profile."""
+        if isinstance(preset, cls):
+            return preset
+        key = str(preset).strip().lower()
+        if key not in CADENCE_PRESETS:
+            valid = ", ".join(sorted(CADENCE_PRESETS.keys()))
+            raise ValueError(f"Unknown cadence preset {preset!r}; expected one of: {valid}")
+        return CADENCE_PRESETS[key]
+
+
+CADENCE_PRESETS: Dict[str, CadenceProfile] = {
+    "natural": CadenceProfile(
+        name="natural",
+        chars_per_sec=2.8,
+        px_per_char_at_unit_size=1.625,
+        reference_font_size=26.0,
+        fixed_glyph_px_per_sec=None,
+        word_pause_s=0.10,
+        clause_pause_s=0.16,
+        sentence_pause_s=0.26,
+        line_pause_s=0.24,
+        gap_sec=0.04,
+        hl_px_per_sec=800.0,
+        graphic_speed_mult=1.0,
+        poly_sec=0.18,
+        art_sec=3.5,
+    ),
+    "deliberate": CadenceProfile(
+        name="deliberate",
+        chars_per_sec=2.0,
+        px_per_char_at_unit_size=1.625,
+        reference_font_size=26.0,
+        fixed_glyph_px_per_sec=None,
+        word_pause_s=0.14,
+        clause_pause_s=0.22,
+        sentence_pause_s=0.36,
+        line_pause_s=0.32,
+        gap_sec=0.05,
+        hl_px_per_sec=650.0,
+        graphic_speed_mult=0.85,
+        poly_sec=0.20,
+        art_sec=4.0,
+    ),
+    "brisk": CadenceProfile(
+        name="brisk",
+        chars_per_sec=4.6,
+        px_per_char_at_unit_size=1.625,
+        reference_font_size=26.0,
+        fixed_glyph_px_per_sec=None,
+        word_pause_s=0.06,
+        clause_pause_s=0.10,
+        sentence_pause_s=0.16,
+        line_pause_s=0.15,
+        gap_sec=0.03,
+        hl_px_per_sec=950.0,
+        graphic_speed_mult=1.15,
+        poly_sec=0.15,
+        art_sec=2.8,
+    ),
+    "legacy": CadenceProfile(
+        name="legacy",
+        chars_per_sec=8.5,
+        px_per_char_at_unit_size=1.625,
+        reference_font_size=26.0,
+        fixed_glyph_px_per_sec=380.0,
+        word_pause_s=0.0,
+        clause_pause_s=0.0,
+        sentence_pause_s=0.0,
+        line_pause_s=0.0,
+        gap_sec=0.06,
+        hl_px_per_sec=800.0,
+        graphic_speed_mult=1.0,
+        poly_sec=0.18,
+        art_sec=3.5,
+    ),
+}
+
+
+def resolve_cadence(cadence: Optional[Union[str, CadenceProfile]] = None) -> CadenceProfile:
+    """Resolve a cadence preset name or ``CadenceProfile`` (defaults to ``'natural'``)."""
+    if cadence is None:
+        return CADENCE_PRESETS["natural"]
+    return CadenceProfile.from_preset(cadence)
 
 
 def schedule_sequential(
@@ -58,50 +198,147 @@ def _strokes_total_px(strokes: Sequence[Any]) -> float:
     return total
 
 
+def _resolve_pause_seconds(payload: Any, profile: CadenceProfile) -> float:
+    """Resolve a ``'pause'`` item payload (float, str kind, or dict) into seconds."""
+    if isinstance(payload, (int, float)) and not isinstance(payload, bool):
+        return max(0.0, float(payload))
+    if isinstance(payload, str):
+        return profile.pause_duration(payload)
+    if isinstance(payload, dict):
+        if "duration_s" in payload and payload["duration_s"] is not None:
+            return max(0.0, float(payload["duration_s"]))
+        return profile.pause_duration(str(payload.get("kind", "word")), count=int(payload.get("count", 1)))
+    return 0.0
+
+
+def _resolve_item_durations(
+    items: Sequence[Tuple[Any, ...]],
+    glyph_px_per_sec: Optional[float] = None,
+    hl_px_per_sec: Optional[float] = None,
+    poly_sec: Optional[float] = None,
+    art_sec: Optional[float] = None,
+    gap_sec: Optional[float] = None,
+    cadence: Optional[Union[str, CadenceProfile]] = None,
+) -> List[Tuple[str, Any, float, float]]:
+    """Resolve per-item ``(kind, payload, duration_s, gap_before_s)`` aligned 1-to-1 with ``items``."""
+    # Explicit glyph_px_per_sec without an explicit cadence restores legacy pixel-rate timing.
+    if cadence is None and glyph_px_per_sec is not None:
+        profile = CADENCE_PRESETS["legacy"]
+    else:
+        profile = resolve_cadence(cadence)
+
+    eff_hl = profile.hl_px_per_sec if hl_px_per_sec is None else float(hl_px_per_sec)
+    eff_poly = profile.poly_sec if poly_sec is None else float(poly_sec)
+    eff_art = profile.art_sec if art_sec is None else float(art_sec)
+    eff_gap = profile.gap_sec if gap_sec is None else float(gap_sec)
+
+    if glyph_px_per_sec is not None and glyph_px_per_sec <= 0.0:
+        raise ValueError("glyph_px_per_sec must be > 0")
+    if eff_hl <= 0.0:
+        raise ValueError("hl_px_per_sec must be > 0")
+
+    resolved: List[Tuple[str, Any, float, float]] = []
+    prev_was_pause = False
+    has_prev_emitted = False
+
+    for entry in items:
+        kind, payload = entry[0], entry[1]
+        meta = entry[2] if len(entry) >= 3 and isinstance(entry[2], dict) else {}
+
+        if kind == "pause":
+            dur = _resolve_pause_seconds(payload, profile)
+            resolved.append((kind, payload, dur, 0.0))
+            if dur > 0.0:
+                prev_was_pause = True
+                has_prev_emitted = True
+            continue
+
+        if kind == "strokes":
+            px = _strokes_total_px(payload)
+            if glyph_px_per_sec is not None:
+                speed = float(glyph_px_per_sec)
+            elif meta.get("role") == "graphic":
+                base_spd = float(meta.get("base_px_per_sec", 620.0))
+                speed = profile.graphic_px_per_sec(base_spd)
+            else:
+                font_sz = meta.get("font_size")
+                speed = profile.text_px_per_sec(float(font_sz) if font_sz is not None else None)
+            default_min = 0.01 if meta.get("no_gap_before") else (0.04 if meta.get("role") == "text" else 0.08)
+            min_dur = float(meta.get("min_dur", default_min))
+            dur = max(min_dur, px / speed)
+        elif kind == "hl":
+            w = float(payload[2]) if len(payload) >= 3 else 200.0
+            dur = max(0.15, w / eff_hl)
+        elif kind == "poly":
+            dur = max(0.04, eff_poly)
+        elif kind == "art":
+            dur = max(0.5, eff_art)
+        else:
+            dur = 0.25
+
+        no_gap = bool(meta.get("no_gap_before", False))
+        gb = 0.0 if (not has_prev_emitted or prev_was_pause or no_gap) else eff_gap
+        resolved.append((kind, payload, dur, gb))
+        prev_was_pause = False
+        has_prev_emitted = True
+
+    return resolved
+
+
 def schedule_by_speed(
     items: Sequence[Tuple[Any, ...]],
-    glyph_px_per_sec: float = 380.0,
-    hl_px_per_sec: float = 800.0,
-    poly_sec: float = 0.18,
-    art_sec: float = 3.5,
-    gap_sec: float = 0.06,
+    glyph_px_per_sec: Optional[float] = None,
+    hl_px_per_sec: Optional[float] = None,
+    poly_sec: Optional[float] = None,
+    art_sec: Optional[float] = None,
+    gap_sec: Optional[float] = None,
     t_start: float = 0.01,
     t_end: float = 0.96,
+    cadence: Optional[Union[str, CadenceProfile]] = None,
 ) -> Tuple[List[ScheduledItem], float]:
-    """Schedule items by true physical pen speed (pixels/sec) so glyphs never rush.
+    """Schedule items by human-paced cadence or explicit physical pen speed (pixels/sec).
 
-    Accepts 2-tuples ``(kind, payload)`` or 3-tuples ``(kind, payload, _)`` and
-    returns ``(scheduled_items, recommended_duration_s)``. Lower ``glyph_px_per_sec``
-    (e.g. 220) gives slow, deliberate calligraphy; higher values (e.g. 700) give a
-    brisk speed-sketch.
+    Accepts 2-tuples ``(kind, payload)`` or 3-tuples ``(kind, payload, meta)`` and
+    returns ``(scheduled_items, recommended_duration_s)``.
+
+    Supports ``kind == "pause"`` items whose payload is either an explicit duration
+    in seconds (float) or a symbolic pause kind (``"word"``, ``"clause"``,
+    ``"sentence"``, ``"line"``) resolved against ``cadence``. Passing an explicit
+    ``glyph_px_per_sec`` without ``cadence`` restores legacy pixel-rate timing.
     """
-    if glyph_px_per_sec <= 0.0 or hl_px_per_sec <= 0.0:
+    if glyph_px_per_sec is not None and glyph_px_per_sec <= 0.0:
+        raise ValueError("glyph_px_per_sec and hl_px_per_sec must be > 0")
+    if hl_px_per_sec is not None and hl_px_per_sec <= 0.0:
         raise ValueError("glyph_px_per_sec and hl_px_per_sec must be > 0")
     if not items:
         return ([], 0.0)
 
-    durations: List[Tuple[str, Any, float]] = []
-    for entry in items:
-        kind, payload = entry[0], entry[1]
-        if kind == "strokes":
-            px = _strokes_total_px(payload)
-            dur = max(0.08, px / glyph_px_per_sec)
-        elif kind == "hl":
-            w = float(payload[2]) if len(payload) >= 3 else 200.0
-            dur = max(0.15, w / hl_px_per_sec)
-        elif kind == "poly":
-            dur = max(0.04, poly_sec)
-        elif kind == "art":
-            dur = max(0.5, art_sec)
-        else:
-            dur = 0.25
-        durations.append((kind, payload, dur))
+    resolved = _resolve_item_durations(
+        items,
+        glyph_px_per_sec=glyph_px_per_sec,
+        hl_px_per_sec=hl_px_per_sec,
+        poly_sec=poly_sec,
+        art_sec=art_sec,
+        gap_sec=gap_sec,
+        cadence=cadence,
+    )
+    active = [(k, p, d, gb) for k, p, d, gb in resolved if d > 0.0]
+    if not active:
+        return ([], 0.0)
 
-    total_draw_s = sum(d for _, _, d in durations) + gap_sec * max(0, len(durations) - 1)
+    total_draw_s = sum(d + gb for _, _, d, gb in active)
     span_frac = max(1e-4, t_end - t_start)
     total_s = total_draw_s / span_frac
-    gap_norm = (gap_sec / total_s) if total_s > 1e-6 else 0.0
-    sched = schedule_sequential(durations, t_start=t_start, t_end=t_end, gap=gap_norm)
+
+    sched: List[ScheduledItem] = []
+    cur = t_start
+    last_idx = len(active) - 1
+    for idx, (kind, payload, dur, gb) in enumerate(active):
+        if gb > 0.0:
+            cur += gb / total_s
+        end_t = t_end if idx == last_idx else cur + (dur / total_s)
+        sched.append((kind, payload, cur, end_t))
+        cur = end_t
     return (sched, total_s)
 
 

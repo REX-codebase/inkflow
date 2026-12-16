@@ -31,6 +31,7 @@ from .glyphs import (
     LATEX_SYMBOLS,
     measure_line_width,
     build_handwriting_strokes,
+    build_handwriting_word_chunks,
 )
 from .mathjax import (
     Anchor,
@@ -54,6 +55,9 @@ from .native_backend import (
     native_available,
 )
 from .scene import (
+    CadenceProfile,
+    CADENCE_PRESETS,
+    resolve_cadence,
     schedule_sequential,
     schedule_by_speed,
     IncrementalWhiteboardScene,
@@ -176,7 +180,11 @@ __all__ = [
     "measure_mathjax_bbox",
     "measure_mathjax_width",
     "build_handwriting_strokes",
+    "build_handwriting_word_chunks",
     "build_mathjax_strokes",
+    "CadenceProfile",
+    "CADENCE_PRESETS",
+    "resolve_cadence",
     "schedule_sequential",
     "schedule_by_speed",
     "curved_arrow_strokes",
