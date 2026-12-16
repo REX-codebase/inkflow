@@ -256,6 +256,41 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.inkflow_multiply_blit.restype = None
 
+    lib.inkflow_multiply_blit_rect.argtypes = [
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _U64_P,
+        ctypes.c_int32,
+    ]
+    lib.inkflow_multiply_blit_rect.restype = None
+
+    lib.inkflow_multiply_blit_indexed.argtypes = [
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _I32_P,
+        _I32_P,
+        _U8_P,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        _U64_P,
+        ctypes.c_int32,
+    ]
+    lib.inkflow_multiply_blit_indexed.restype = None
+
     lib.inkflow_fill_polygon_mask.argtypes = [
         _U8_P,
         _U8_P,
@@ -662,6 +697,82 @@ class NativeWhiteboardScene:
             if kind == "art" and hasattr(payload, "reset"):
                 payload.reset()
 
+    def _blit_art_rect(
+        self,
+        dst_ptr: Any,
+        art: Any,
+        src_bgr: np.ndarray,
+        rx0: int,
+        ry0: int,
+        rx1: int,
+        ry1: int,
+        mask_u8: Optional[np.ndarray],
+        mask_stride: int,
+        mark_dirty: bool,
+    ) -> None:
+        if not (math.isfinite(art.x0) and math.isfinite(art.y0) and art.w > 0 and art.h > 0):
+            return
+        dst_x = int(art.x0)
+        dst_y = int(art.y0)
+        if dst_x + rx0 >= self.W or dst_y + ry0 >= self.H or dst_x + rx1 <= 0 or dst_y + ry1 <= 0:
+            return
+        src_c = src_bgr if src_bgr.flags.c_contiguous else np.ascontiguousarray(src_bgr, dtype=np.uint8)
+        mask_ptr = None
+        if mask_u8 is not None:
+            mask_c = mask_u8 if mask_u8.flags.c_contiguous else np.ascontiguousarray(mask_u8, dtype=np.uint8)
+            mask_ptr = mask_c.ctypes.data_as(_U8_P)
+        self._lib.inkflow_multiply_blit_rect(
+            dst_ptr,
+            self.W,
+            self.H,
+            src_c.ctypes.data_as(_U8_P),
+            art.w,
+            art.h,
+            rx0,
+            ry0,
+            rx1,
+            ry1,
+            mask_ptr,
+            mask_stride,
+            dst_x,
+            dst_y,
+            self._dirty_ptr if mark_dirty else None,
+            self._num_dirty_words if mark_dirty else 0,
+        )
+
+    def _blit_art_indexed(
+        self,
+        dst_ptr: Any,
+        art: Any,
+        xs: np.ndarray,
+        ys: np.ndarray,
+        bgr: np.ndarray,
+        mark_dirty: bool,
+    ) -> None:
+        count = int(xs.size)
+        if count <= 0 or not (math.isfinite(art.x0) and math.isfinite(art.y0) and art.w > 0 and art.h > 0):
+            return
+        dst_x = int(art.x0)
+        dst_y = int(art.y0)
+        if dst_x >= self.W or dst_y >= self.H or dst_x + art.w <= 0 or dst_y + art.h <= 0:
+            return
+        xs_c = xs if xs.flags.c_contiguous else np.ascontiguousarray(xs, dtype=np.int32)
+        ys_c = ys if ys.flags.c_contiguous else np.ascontiguousarray(ys, dtype=np.int32)
+        bgr_c = bgr if bgr.flags.c_contiguous else np.ascontiguousarray(bgr, dtype=np.uint8)
+        self._lib.inkflow_multiply_blit_indexed(
+            dst_ptr,
+            self.W,
+            self.H,
+            xs_c.ctypes.data_as(_I32_P),
+            ys_c.ctypes.data_as(_I32_P),
+            bgr_c.ctypes.data_as(_U8_P),
+            count,
+            dst_x,
+            dst_y,
+            self._dirty_ptr if mark_dirty else None,
+            self._num_dirty_words if mark_dirty else 0,
+        )
+
     def _draw_art_native(
         self,
         dst_ptr: Any,
@@ -676,7 +787,7 @@ class NativeWhiteboardScene:
             return None
         active_tip = None
         if p < 0.82:
-            tip = art._advance_ink_to((p / 0.82) * art.total_len)
+            tip, _, _ = art._advance_ink_to((p / 0.82) * art.total_len)
             if tip is not None:
                 active_tip = (tip[0], tip[1], INK)
             wash_p = 0.0
@@ -696,9 +807,7 @@ class NativeWhiteboardScene:
                 comp = art.wash_bgr
             else:
                 sw = np.clip((wash_p * 1.18 - art.wash_order) / 0.18, 0.0, 1.0)[:, :, None]
-                comp = (
-                    art.ink_bgr.astype(np.float32) * (1.0 - sw) + art.wash_bgr.astype(np.float32) * sw
-                ).astype(np.uint8)
+                comp = (art._ink_f32 + art._wash_delta_f32 * sw).astype(np.uint8)
             art._native_comp = np.ascontiguousarray(comp, dtype=np.uint8)
 
         if math.isfinite(art.x0) and math.isfinite(art.y0) and art.w > 0 and art.h > 0:
@@ -889,6 +998,38 @@ class NativeWhiteboardScene:
                     self._dirty_ptr,
                     self._num_dirty_words,
                 )
+        elif kind == "art":
+            art = packed
+            if not art.finished_ink:
+                unrevealed = (art.reveal_mask == 0).view(np.uint8)
+                self._blit_art_rect(
+                    self._baked_ptr,
+                    art,
+                    art.ink_bgr,
+                    0,
+                    0,
+                    art.w,
+                    art.h,
+                    unrevealed,
+                    art.w,
+                    mark_dirty=True,
+                )
+                art.reveal_mask[:, :] = 255
+                art.drawn_len = art.total_len
+                art.finished_ink = True
+            n_wash = int(art._wash_ord_sorted.size)
+            if art._native_wash_baked_idx < n_wash:
+                s0 = art._native_wash_baked_idx
+                self._blit_art_indexed(
+                    self._baked_ptr,
+                    art,
+                    art._wash_x[s0:],
+                    art._wash_y[s0:],
+                    art._wash_bgr_sorted[s0:],
+                    mark_dirty=True,
+                )
+                art._native_wash_baked_idx = n_wash
+            art._last_progress = 1.0
         else:
             self._draw_packed_item(self._baked_ptr, idx, 1.0)
 
@@ -904,13 +1045,17 @@ class NativeWhiteboardScene:
             self._bake_remaining_item(self._baked_up_to)
             self.baked_up_to += 1
 
-        # 2. Sub-primitive bake for active "strokes" / "poly" item before tile restore
+        # 2. Sub-primitive bake for active "strokes" / "poly" / "art" item before tile restore
         active_kind: Optional[str] = None
         active_p: float = 0.0
         active_done: int = 0
         active_partial_limit: float = 0.0
         active_has_partial: bool = False
         active_poly_lp: float = 0.0
+        active_art_tip: Optional[Tuple[float, float, Color]] = None
+        active_art_wash_p: float = 0.0
+        active_art_done_idx: int = 0
+        active_art_act_idx: int = 0
 
         if self._baked_up_to < len(self.items):
             kind, _, t0, t1 = self.items[self._baked_up_to]
@@ -973,6 +1118,80 @@ class NativeWhiteboardScene:
                         if done_count < n_poly and lp > 0.001:
                             active_has_partial = True
                             active_poly_lp = lp
+                elif kind == "art":
+                    art = self._packed[self._baked_up_to]
+                    if active_p < art._last_progress:
+                        art.reset()
+                    art._last_progress = active_p
+                    if active_p > 0.0:
+                        if active_p < 0.82:
+                            tip, dirty_rect, delta_u8 = art._advance_ink_to((active_p / 0.82) * art.total_len)
+                            if dirty_rect is not None and delta_u8 is not None:
+                                rx0, ry0, rx1, ry1 = dirty_rect
+                                self._blit_art_rect(
+                                    self._baked_ptr,
+                                    art,
+                                    art.ink_bgr,
+                                    rx0,
+                                    ry0,
+                                    rx1,
+                                    ry1,
+                                    delta_u8,
+                                    rx1 - rx0,
+                                    mark_dirty=True,
+                                )
+                            if tip is not None:
+                                active_art_tip = (tip[0], tip[1], INK)
+                        else:
+                            if not art.finished_ink:
+                                unrevealed = (art.reveal_mask == 0).view(np.uint8)
+                                self._blit_art_rect(
+                                    self._baked_ptr,
+                                    art,
+                                    art.ink_bgr,
+                                    0,
+                                    0,
+                                    art.w,
+                                    art.h,
+                                    unrevealed,
+                                    art.w,
+                                    mark_dirty=True,
+                                )
+                                art.reveal_mask[:, :] = 255
+                                art.drawn_len = art.total_len
+                                art.finished_ink = True
+                            wash_p = min(1.0, (active_p - 0.82) / 0.18)
+                            n_wash = int(art._wash_ord_sorted.size)
+                            s0 = art._native_wash_baked_idx
+                            if n_wash > 0:
+                                if wash_p >= 1.0:
+                                    idx_done = n_wash
+                                    idx_act = n_wash
+                                elif wash_p > 0.0:
+                                    done_thresh = np.float32(wash_p * 1.18 - 0.18)
+                                    active_thresh = np.float32(wash_p * 1.18)
+                                    idx_done = int(np.searchsorted(art._wash_ord_sorted, done_thresh, side="right"))
+                                    if idx_done < s0:
+                                        idx_done = s0
+                                    idx_act = int(np.searchsorted(art._wash_ord_sorted, active_thresh, side="left"))
+                                    if idx_act < idx_done:
+                                        idx_act = idx_done
+                                else:
+                                    idx_done = s0
+                                    idx_act = s0
+                                if idx_done > s0:
+                                    self._blit_art_indexed(
+                                        self._baked_ptr,
+                                        art,
+                                        art._wash_x[s0:idx_done],
+                                        art._wash_y[s0:idx_done],
+                                        art._wash_bgr_sorted[s0:idx_done],
+                                        mark_dirty=True,
+                                    )
+                                    art._native_wash_baked_idx = idx_done
+                                active_art_done_idx = idx_done
+                                active_art_act_idx = idx_act
+                            active_art_wash_p = wash_p
 
         # 3. Restore ONLY dirty 64x64 tiles from baked_buf -> frame_buf (clears dirty_bits)
         self._lib.inkflow_tile_restore(
@@ -1018,6 +1237,34 @@ class NativeWhiteboardScene:
                         self._dirty_ptr,
                         self._num_dirty_words,
                     )
+            elif active_kind == "art":
+                if active_p < 0.82:
+                    tool, tip = ("pen", active_art_tip)
+                elif 0.0 < active_art_wash_p < 1.0 and active_art_act_idx > active_art_done_idx:
+                    art = self._packed[self._baked_up_to]
+                    i0 = active_art_done_idx
+                    i1 = active_art_act_idx
+                    active_thresh = np.float32(active_art_wash_p * 1.18)
+                    sw = np.clip(
+                        (active_thresh - art._wash_ord_sorted[i0:i1]) * np.float32(1.0 / 0.18),
+                        0.0,
+                        1.0,
+                    )[:, None]
+                    band_bgr = (
+                        art._wash_ink_f32_sorted[i0:i1]
+                        + art._wash_delta_f32_sorted[i0:i1] * sw
+                    ).astype(np.uint8)
+                    self._blit_art_indexed(
+                        self._frame_ptr,
+                        art,
+                        art._wash_x[i0:i1],
+                        art._wash_y[i0:i1],
+                        band_bgr,
+                        mark_dirty=True,
+                    )
+                    tool, tip = ("pen", None)
+                else:
+                    tool, tip = ("pen", None)
             else:
                 tool, tip = self._draw_packed_item(self._frame_ptr, self._baked_up_to, active_p)
 

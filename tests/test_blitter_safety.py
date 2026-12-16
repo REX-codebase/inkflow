@@ -210,6 +210,121 @@ class TestBlitterSafety(unittest.TestCase):
         self.assertTrue(np.all(dst[:, 4:, :] == 255))
         self.assertNotEqual(int(dirty[0]), 0)
 
+    def test_inkflow_multiply_blit_rect_and_indexed_safety(self):
+        W, H = 128, 128
+        sw, sh = 32, 32
+        dst = np.full((H, W, 4), 255, dtype=np.uint8)
+        expected = dst.copy()
+
+        src = np.full((sh, sw, 3), 255, dtype=np.uint8)
+        src[4:12, 6:14] = np.array([100, 150, 200], dtype=np.uint8)
+        mask = np.zeros((8, 8), dtype=np.uint8)
+        mask[:, :4] = 255
+
+        num_words = 1
+        dirty = np.zeros(num_words, dtype=np.uint64)
+
+        for dx, dy in [
+            (INT32_MAX, 0),
+            (0, INT32_MAX),
+            (INT32_MIN, 0),
+            (0, INT32_MIN),
+            (2147483600, 10),
+            (-2147483640, 10),
+            (W, 0),
+            (0, H),
+            (-sw, 0),
+            (0, -sh),
+        ]:
+            dirty[:] = 0
+            self.lib.inkflow_multiply_blit_rect(
+                dst.ctypes.data_as(_U8_P),
+                W,
+                H,
+                src.ctypes.data_as(_U8_P),
+                sw,
+                sh,
+                6,
+                4,
+                14,
+                12,
+                mask.ctypes.data_as(_U8_P),
+                8,
+                dx,
+                dy,
+                dirty.ctypes.data_as(_U64_P),
+                num_words,
+            )
+            self.assertTrue(np.array_equal(dst, expected))
+            self.assertEqual(int(dirty[0]), 0)
+
+        # Masked sub-rect blit modifies only masked pixels and marks only touched tile dirty
+        dirty[:] = 0
+        self.lib.inkflow_multiply_blit_rect(
+            dst.ctypes.data_as(_U8_P),
+            W,
+            H,
+            src.ctypes.data_as(_U8_P),
+            sw,
+            sh,
+            6,
+            4,
+            14,
+            12,
+            mask.ctypes.data_as(_U8_P),
+            8,
+            0,
+            0,
+            dirty.ctypes.data_as(_U64_P),
+            num_words,
+        )
+        self.assertTrue(np.all(dst[4:12, 6:10, :3] == np.array([100, 150, 200], dtype=np.uint8)))
+        self.assertTrue(np.all(dst[4:12, 10:14, :3] == 255))
+        # Only tile (0, 0) should be dirty (bit 0)
+        self.assertEqual(int(dirty[0]), 1)
+
+        # Indexed blit safety with extreme coordinates and clipping
+        dst[:] = 255
+        dirty[:] = 0
+        xs = np.array([0, 70, 5], dtype=np.int32)
+        ys = np.array([0, 70, 5], dtype=np.int32)
+        bgr = np.array([[50, 60, 70], [80, 90, 100], [255, 255, 255]], dtype=np.uint8)
+        for dx, dy in [(INT32_MAX, 0), (INT32_MIN, 0), (W, H), (-100, -100)]:
+            self.lib.inkflow_multiply_blit_indexed(
+                dst.ctypes.data_as(_U8_P),
+                W,
+                H,
+                xs.ctypes.data_as(_I32_P),
+                ys.ctypes.data_as(_I32_P),
+                bgr.ctypes.data_as(_U8_P),
+                3,
+                dx,
+                dy,
+                dirty.ctypes.data_as(_U64_P),
+                num_words,
+            )
+            self.assertTrue(np.array_equal(dst, expected))
+            self.assertEqual(int(dirty[0]), 0)
+
+        self.lib.inkflow_multiply_blit_indexed(
+            dst.ctypes.data_as(_U8_P),
+            W,
+            H,
+            xs.ctypes.data_as(_I32_P),
+            ys.ctypes.data_as(_I32_P),
+            bgr.ctypes.data_as(_U8_P),
+            3,
+            0,
+            0,
+            dirty.ctypes.data_as(_U64_P),
+            num_words,
+        )
+        self.assertTrue(np.array_equal(dst[0, 0, :3], np.array([50, 60, 70], dtype=np.uint8)))
+        self.assertTrue(np.array_equal(dst[70, 70, :3], np.array([80, 90, 100], dtype=np.uint8)))
+        self.assertTrue(np.array_equal(dst[5, 5, :3], np.array([255, 255, 255], dtype=np.uint8)))
+        # Tile (0,0) = bit 0, Tile (1,1) = bit 3 (since tiles_x = 2) -> mask = 0b1001 = 9
+        self.assertEqual(int(dirty[0]), 9)
+
     def test_native_scene_guards_non_finite_and_huge_tip_and_overlay_coords(self):
         paper = create_notebook_paper_native(128, 128, ruled=False)
 
