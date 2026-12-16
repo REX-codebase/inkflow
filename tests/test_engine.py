@@ -1442,6 +1442,127 @@ class TestInkFlowEngine(unittest.TestCase):
             f"20 diagonal strokes ({ms_diag:.3f} ms/f) exceeded 1.5x of horizontal ({ms_horiz:.3f} ms/f)",
         )
 
+    def test_crossing_strokes_darken_at_intersection_both_backends(self):
+        W, H = 240, 240
+        paper = np.full((H, W, 4), (232, 241, 244, 255), dtype=np.uint8)
+        crossing = [
+            {"pts": [(40.0, 120.0), (200.0, 120.0)], "color": INK, "width": 20.0},
+            {"pts": [(120.0, 40.0), (120.0, 200.0)], "color": INK, "width": 20.0},
+        ]
+        items = schedule_sequential([("strokes", crossing, 1.0)])
+
+        for backend in ("native", "cairo"):
+            with self.subTest(backend=backend):
+                sc = IncrementalWhiteboardScene(paper, items, W=W, H=H, backend=backend)
+                frame, _ = sc.render_frame(1.0)
+                lum = (
+                    0.114 * frame[:, :, 0].astype(np.float32)
+                    + 0.587 * frame[:, :, 1].astype(np.float32)
+                    + 0.299 * frame[:, :, 2].astype(np.float32)
+                )
+                horiz_arm = float(lum[116:124, 65:85].mean())
+                vert_arm = float(lum[65:85, 116:124].mean())
+                intersection = float(lum[116:124, 116:124].mean())
+
+                # Intersection of two distinct strokes must darken significantly via multiply
+                self.assertLess(
+                    intersection,
+                    min(horiz_arm, vert_arm) - 35.0,
+                    f"{backend}: intersection ({intersection:.1f}) did not darken vs arms ({horiz_arm:.1f}, {vert_arm:.1f})",
+                )
+
+    def test_single_multi_segment_stroke_no_joint_overlap_beads_both_backends(self):
+        W, H = 360, 120
+        paper = np.full((H, W, 4), (232, 241, 244, 255), dtype=np.uint8)
+        # Single stroke with 8 consecutive horizontal segments sharing 7 interior joints
+        pts = [(40.0 + i * 35.0, 60.0) for i in range(9)]
+        stroke = [{"pts": pts, "color": ROYAL, "width": 22.0}]
+        items = schedule_sequential([("strokes", stroke, 1.0)])
+
+        for backend in ("native", "cairo"):
+            with self.subTest(backend=backend):
+                sc = IncrementalWhiteboardScene(paper, items, W=W, H=H, backend=backend)
+                frame, _ = sc.render_frame(1.0)
+                lum = (
+                    0.114 * frame[:, :, 0].astype(np.float32)
+                    + 0.587 * frame[:, :, 1].astype(np.float32)
+                    + 0.299 * frame[:, :, 2].astype(np.float32)
+                )
+                # Compare luminance at interior segment joints vs mid-segments
+                joint_lums = [float(lum[57:63, int(x) - 2 : int(x) + 3].mean()) for x, _ in pts[2:-2]]
+                mid_lums = [
+                    float(lum[57:63, int(0.5 * (pts[i][0] + pts[i + 1][0])) - 2 : int(0.5 * (pts[i][0] + pts[i + 1][0])) + 3].mean())
+                    for i in range(2, len(pts) - 3)
+                ]
+                mean_joint = float(np.mean(joint_lums))
+                mean_mid = float(np.mean(mid_lums))
+                self.assertLess(
+                    abs(mean_joint - mean_mid),
+                    1.5,
+                    f"{backend}: joint overlap darkening detected (joint={mean_joint:.2f} vs mid={mean_mid:.2f})",
+                )
+
+    def test_procedural_fiber_paper_autocorrelation_grain_retention_and_speed(self):
+        import time
+        from inkflow import create_notebook_paper_native, native_available
+
+        self.assertTrue(native_available())
+
+        # 1. Determinism and speed for 1920x1080 C11 paper
+        _ = create_notebook_paper_native(1920, 1080, ruled=True, seed=42)
+        p_1080_a = None
+        elapsed_ms = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            p_1080_a = create_notebook_paper_native(1920, 1080, ruled=True, seed=42)
+            elapsed_ms = min(elapsed_ms, (time.perf_counter() - t0) * 1000.0)
+        p_1080_b = create_notebook_paper_native(1920, 1080, ruled=True, seed=42)
+        self.assertTrue(np.array_equal(p_1080_a, p_1080_b))
+        self.assertTrue(np.all(p_1080_a[:, :, 3] == 255))
+        self.assertLess(elapsed_ms, 30.0, f"1080p C11 paper took {elapsed_ms:.2f} ms (budget < 30 ms)")
+
+        # 2. Native vs Cairo spatial grain parity and lag-1 autocorrelation > 0.35 on X and Y
+        W, H = 480, 270
+        p_nat = create_notebook_paper_native(W, H, ruled=False, seed=42)
+        _, p_cai = create_notebook_paper_surface(W, H, ruled=False, seed=42)
+        self.assertTrue(np.all(p_nat[:, :, 3] == 255))
+        self.assertTrue(np.all(p_cai[:, :, 3] == 255))
+        paper_diff = np.abs(p_nat[:, :, :3].astype(np.float32) - p_cai[:, :, :3].astype(np.float32)).mean()
+        self.assertLess(paper_diff, 1.0)
+
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
+        nx = (xx - W * 0.5) / (W * 0.5)
+        ny = (yy - H * 0.5) / (H * 0.5)
+        design = np.column_stack([np.ones(H * W), nx.ravel(), ny.ravel(), (nx ** 2).ravel(), (ny ** 2).ravel(), (nx * ny).ravel()])
+
+        for name, buf in (("native", p_nat), ("cairo", p_cai)):
+            lum = 0.114 * buf[:, :, 0] + 0.587 * buf[:, :, 1] + 0.299 * buf[:, :, 2]
+            coef, *_ = np.linalg.lstsq(design, lum.ravel(), rcond=None)
+            det = lum - (design @ coef).reshape(H, W)
+            ac_x = float(np.corrcoef(det[:, :-1].ravel(), det[:, 1:].ravel())[0, 1])
+            ac_y = float(np.corrcoef(det[:-1, :].ravel(), det[1:, :].ravel())[0, 1])
+            self.assertGreater(ac_x, 0.35, f"{name} paper lag-1 X autocorr {ac_x:.3f} <= 0.35")
+            self.assertGreater(ac_y, 0.35, f"{name} paper lag-1 Y autocorr {ac_y:.3f} <= 0.35")
+
+        # 3. Inked stroke interior retains > 50% of blank paper luminance std in both backends
+        stroke = [{"pts": [(60.0, 135.0), (420.0, 135.0)], "color": INK, "width": 36.0}]
+        items = schedule_sequential([("strokes", stroke, 1.0)])
+        blank_patch = p_nat[129:141, 100:380, :3].astype(np.float64)
+        blank_std = float((0.114 * blank_patch[:, :, 0] + 0.587 * blank_patch[:, :, 1] + 0.299 * blank_patch[:, :, 2]).std())
+
+        for backend in ("native", "cairo"):
+            with self.subTest(retention_backend=backend):
+                sc = IncrementalWhiteboardScene(p_nat, items, W=W, H=H, backend=backend)
+                frame, _ = sc.render_frame(1.0)
+                ink_patch = frame[129:141, 100:380, :3].astype(np.float64)
+                ink_std = float((0.114 * ink_patch[:, :, 0] + 0.587 * ink_patch[:, :, 1] + 0.299 * ink_patch[:, :, 2]).std())
+                retention = ink_std / blank_std
+                self.assertGreater(
+                    retention,
+                    0.50,
+                    f"{backend}: ink grain retention {retention:.3f} <= 0.50",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

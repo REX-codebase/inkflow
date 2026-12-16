@@ -362,7 +362,10 @@ def create_notebook_paper_native(
     return buf
 
 
-def _color_to_rgba_u32(color: Color, alpha_u8: int = 242) -> int:
+_INK_ABSORPTION_ALPHA_U8 = 130
+
+
+def _color_to_rgba_u32(color: Color, alpha_u8: int = _INK_ABSORPTION_ALPHA_U8) -> int:
     r = max(0, min(255, int(round(color[0] * 255.0))))
     g = max(0, min(255, int(round(color[1] * 255.0))))
     b = max(0, min(255, int(round(color[2] * 255.0))))
@@ -445,7 +448,7 @@ class PackedStrokeBatch:
                     rs.append(0.5 * (seg_r[i - 1] + seg_r[i]))
 
             offs.append(len(xs))
-            rgbas.append(_color_to_rgba_u32(col, 242))
+            rgbas.append(_color_to_rgba_u32(col, _INK_ABSORPTION_ALPHA_U8))
             slens.append(eff_len)
             colors.append(col)
 

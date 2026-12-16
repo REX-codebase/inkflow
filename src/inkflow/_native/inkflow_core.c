@@ -26,6 +26,7 @@
 
 #define TILE_SHIFT 6
 #define TILE_SIZE  64
+#define INK_ABSORPTION_ALPHA_U8 130u
 
 static inline float clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -81,22 +82,15 @@ static inline void mark_dirty_rect(
     }
 }
 
-/* SplitMix64 fast deterministic PRNG for rag-paper Gaussian grain */
-static inline uint64_t splitmix64(uint64_t *state) {
-    uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    return z ^ (z >> 31);
-}
-
-static inline float prng_normal(uint64_t *state) {
-    /* Fast Bates/CLT approximation (sum of 4 uniforms - 2) scaled to sigma=1.0 */
-    uint64_t r = splitmix64(state);
-    float u0 = (float)(r & 0xFFFFu) * (1.0f / 65536.0f);
-    float u1 = (float)((r >> 16) & 0xFFFFu) * (1.0f / 65536.0f);
-    float u2 = (float)((r >> 32) & 0xFFFFu) * (1.0f / 65536.0f);
-    float u3 = (float)((r >> 48) & 0xFFFFu) * (1.0f / 65536.0f);
-    return (u0 + u1 + u2 + u3 - 2.0f) * 1.7320508f;
+/* Deterministic 2D integer hash (SplitMix64 mixing) -> float in [-1.0, 1.0] */
+static inline float hash2d_value(int32_t gx, int32_t gy, uint64_t layer_seed) {
+    uint64_t h = layer_seed;
+    h ^= (uint64_t)(uint32_t)gx * 0x9e3779b97f4a7c15ULL;
+    h ^= (uint64_t)(uint32_t)gy * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+    h ^= (h >> 31);
+    return (float)(h >> 40) * (2.0f / 16777215.0f) - 1.0f;
 }
 
 static inline void blend_pixel_over(
@@ -121,6 +115,172 @@ static inline void blend_pixel_over(
     px[3] = 255u;
 }
 
+static inline void blend_pixel_multiply(
+    uint8_t *px,
+    uint8_t sb,
+    uint8_t sg,
+    uint8_t sr,
+    uint32_t a
+) {
+    if (a == 0u) return;
+    uint32_t inv_a = 255u - a;
+    uint32_t mb = (px[0] * (uint32_t)sb + 127u) / 255u;
+    uint32_t mg = (px[1] * (uint32_t)sg + 127u) / 255u;
+    uint32_t mr = (px[2] * (uint32_t)sr + 127u) / 255u;
+    px[0] = (uint8_t)((px[0] * inv_a + mb * a + 127u) / 255u);
+    px[1] = (uint8_t)((px[1] * inv_a + mg * a + 127u) / 255u);
+    px[2] = (uint8_t)((px[2] * inv_a + mr * a + 127u) / 255u);
+    px[3] = 255u;
+}
+
+typedef struct {
+    int32_t  cw;
+    int32_t  ch;
+    float    weight;
+    uint64_t seed;
+    int32_t  gw;
+    int32_t  cur_gy;
+    float   *row_top;
+    float   *row_bot;
+    float    smooth_x[32];
+} PaperNoiseLayer;
+
+static void paper_layer_fill_row(float *dst, int32_t gw, int32_t gy, uint64_t seed, float weight) {
+    for (int32_t gx = 0; gx < gw; ++gx) {
+        dst[gx] = hash2d_value(gx, gy, seed) * weight;
+    }
+}
+
+static inline void paper_layer_accum_fixed(
+    float * restrict row_grain,
+    int32_t W,
+    const float * restrict rtop,
+    const float * restrict rbot,
+    const float * restrict slut,
+    float sy,
+    int32_t cw,
+    int32_t overwrite
+) {
+    int32_t x = 0;
+    int32_t gx = 0;
+    float v0 = rtop[0] + sy * (rbot[0] - rtop[0]);
+    int32_t limit = W - cw;
+
+    if (overwrite) {
+        while (x <= limit) {
+            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
+            float dv = v1 - v0;
+            float * restrict dst = row_grain + x;
+            for (int32_t rx = 0; rx < cw; ++rx) {
+                dst[rx] = v0 + dv * slut[rx];
+            }
+            v0 = v1;
+            x += cw;
+            ++gx;
+        }
+        if (x < W) {
+            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
+            float dv = v1 - v0;
+            for (int32_t rx = 0; x + rx < W; ++rx) {
+                row_grain[x + rx] = v0 + dv * slut[rx];
+            }
+        }
+    } else {
+        while (x <= limit) {
+            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
+            float dv = v1 - v0;
+            float * restrict dst = row_grain + x;
+            for (int32_t rx = 0; rx < cw; ++rx) {
+                dst[rx] += v0 + dv * slut[rx];
+            }
+            v0 = v1;
+            x += cw;
+            ++gx;
+        }
+        if (x < W) {
+            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
+            float dv = v1 - v0;
+            for (int32_t rx = 0; x + rx < W; ++rx) {
+                row_grain[x + rx] += v0 + dv * slut[rx];
+            }
+        }
+    }
+}
+
+static void paper_layer_accum_row(
+    float * restrict row_grain,
+    int32_t W,
+    const PaperNoiseLayer *L,
+    float sy,
+    int32_t overwrite
+) {
+    const float * restrict rtop = L->row_top;
+    const float * restrict rbot = L->row_bot;
+    const float * restrict slut = L->smooth_x;
+    const int32_t cw = L->cw;
+
+    if (cw == 2 && !overwrite) {
+        int32_t x = 0;
+        int32_t gx = 0;
+        float v0 = rtop[0] + sy * (rbot[0] - rtop[0]);
+        int32_t limit = W - 1;
+        while (x < limit) {
+            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
+            row_grain[x] += v0;
+            row_grain[x + 1] += 0.5f * (v0 + v1);
+            v0 = v1;
+            x += 2;
+            ++gx;
+        }
+        if (x < W) {
+            row_grain[x] += v0;
+        }
+        return;
+    }
+
+    if (cw == 3 && !overwrite) {
+        const float s1 = slut[1];
+        const float s2 = slut[2];
+        int32_t x = 0;
+        int32_t gx = 0;
+        float v0 = rtop[0] + sy * (rbot[0] - rtop[0]);
+        int32_t limit = W - 2;
+        while (x < limit) {
+            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
+            float dv = v1 - v0;
+            row_grain[x] += v0;
+            row_grain[x + 1] += v0 + dv * s1;
+            row_grain[x + 2] += v0 + dv * s2;
+            v0 = v1;
+            x += 3;
+            ++gx;
+        }
+        if (x < W) {
+            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
+            float dv = v1 - v0;
+            for (int32_t rx = 0; x + rx < W; ++rx) {
+                row_grain[x + rx] += v0 + dv * slut[rx];
+            }
+        }
+        return;
+    }
+
+    if (cw == 24 && overwrite) {
+        paper_layer_accum_fixed(row_grain, W, rtop, rbot, slut, sy, 24, 1);
+        return;
+    }
+    if (cw == 6 && !overwrite) {
+        paper_layer_accum_fixed(row_grain, W, rtop, rbot, slut, sy, 6, 0);
+        return;
+    }
+    if (cw == 32 && !overwrite) {
+        paper_layer_accum_fixed(row_grain, W, rtop, rbot, slut, sy, 32, 0);
+        return;
+    }
+
+    paper_layer_accum_fixed(row_grain, W, rtop, rbot, slut, sy, cw, overwrite);
+}
+
 /* ============================================================================
  * 1. PROCEDURAL RAG-PAPER & SCALED NOTEBOOK RULING SHADER
  * ========================================================================== */
@@ -135,26 +295,114 @@ INKFLOW_API void inkflow_create_paper(
     int32_t top_margin
 ) {
     if (!bgra || W <= 0 || H <= 0) return;
-    uint64_t rng = seed ? seed : 42ULL;
+
+    /* Multi-scale cold-press value noise + anisotropic horizontal/vertical rag fibers */
+    static const int32_t k_cw[5] = { 24,  6, 3, 32,  2 };
+    static const int32_t k_ch[5] = { 24,  6, 3,  2, 32 };
+    static const float   k_wt[5] = { 3.0f, 5.0f, 3.4f, 3.0f, 2.6f };
+    static const uint64_t k_salt[5] = {
+        0x9e3779b97f4a7c15ULL,
+        0xbf58476d1ce4e5b9ULL,
+        0x94d049bb133111ebULL,
+        0x517cc1b727220a95ULL,
+        0x2545f4914f6cdd1dULL
+    };
+
+    PaperNoiseLayer layers[5];
+    size_t total_grid_floats = 0;
+    for (int32_t l = 0; l < 5; ++l) {
+        layers[l].cw = k_cw[l];
+        layers[l].ch = k_ch[l];
+        layers[l].weight = k_wt[l];
+        layers[l].seed = seed ^ k_salt[l];
+        layers[l].gw = (W - 1) / k_cw[l] + 2;
+        layers[l].cur_gy = -2;
+        layers[l].row_top = NULL;
+        layers[l].row_bot = NULL;
+        float inv_cw = 1.0f / (float)k_cw[l];
+        for (int32_t rx = 0; rx < k_cw[l]; ++rx) {
+            float fx = (float)rx * inv_cw;
+            layers[l].smooth_x[rx] = fx * fx * (3.0f - 2.0f * fx);
+        }
+        total_grid_floats += (size_t)layers[l].gw * 2u;
+    }
+
+    size_t scratch_floats = (size_t)W * 2u + total_grid_floats;
+    float stack_scratch[10240];
+    float *scratch = stack_scratch;
+    if (scratch_floats > (sizeof(stack_scratch) / sizeof(stack_scratch[0]))) {
+        scratch = (float *)malloc(scratch_floats * sizeof(float));
+        if (!scratch) return;
+    }
+
+    float *row_grain = scratch;
+    float *nx2_row = scratch + (size_t)W;
+    float *cursor = scratch + (size_t)W * 2u;
+    for (int32_t l = 0; l < 5; ++l) {
+        layers[l].row_top = cursor;
+        cursor += (size_t)layers[l].gw;
+        layers[l].row_bot = cursor;
+        cursor += (size_t)layers[l].gw;
+    }
+
     float inv_hw = 2.0f / (float)(W > 1 ? W : 1);
     float inv_hh = 2.0f / (float)(H > 1 ? H : 1);
+    for (int32_t x = 0; x < W; ++x) {
+        float nx = (float)x * inv_hw - 1.0f;
+        nx2_row[x] = nx * nx;
+    }
 
     for (int32_t y = 0; y < H; ++y) {
+        for (int32_t l = 0; l < 5; ++l) {
+            PaperNoiseLayer *L = &layers[l];
+            int32_t gy = y / L->ch;
+            if (gy != L->cur_gy) {
+                if (gy == L->cur_gy + 1) {
+                    float *tmp = L->row_top;
+                    L->row_top = L->row_bot;
+                    L->row_bot = tmp;
+                    paper_layer_fill_row(L->row_bot, L->gw, gy + 1, L->seed, L->weight);
+                } else {
+                    paper_layer_fill_row(L->row_top, L->gw, gy, L->seed, L->weight);
+                    paper_layer_fill_row(L->row_bot, L->gw, gy + 1, L->seed, L->weight);
+                }
+                L->cur_gy = gy;
+            }
+
+            float fy = (float)(y - gy * L->ch) / (float)L->ch;
+            float sy = fy * fy * (3.0f - 2.0f * fy);
+            paper_layer_accum_row(row_grain, W, L, sy, l == 0);
+        }
+
         float ny = (float)y * inv_hh - 1.0f;
         float ny2 = ny * ny;
-        uint8_t *row = bgra + (size_t)y * (size_t)W * 4u;
+        float base_vig = 1.0f - 0.055f * ny2;
+        uint8_t * restrict row = bgra + (size_t)y * (size_t)W * 4u;
+        const float * restrict rg = row_grain;
+        const float * restrict nx2r = nx2_row;
         for (int32_t x = 0; x < W; ++x) {
-            float nx = (float)x * inv_hw - 1.0f;
-            float r2 = nx * nx + ny2;
-            if (r2 > 2.0f) r2 = 2.0f;
-            float vig = 1.0f - 0.055f * r2;
-            float g = prng_normal(&rng) * 2.2f;
-            uint8_t *px = row + (size_t)x * 4u;
-            px[0] = clamp_u8((232.0f + g) * vig);
-            px[1] = clamp_u8((241.0f + g) * vig);
-            px[2] = clamp_u8((244.0f + g) * vig);
-            px[3] = 255u;
+            float vig = base_vig - 0.055f * nx2r[x];
+            float g = rg[x];
+            int32_t b8 = (int32_t)((232.0f + g) * vig + 0.5f);
+            int32_t g8 = (int32_t)((241.0f + g) * vig + 0.5f);
+            int32_t r8 = (int32_t)((244.0f + g) * vig + 0.5f);
+            b8 = b8 < 0 ? 0 : (b8 > 255 ? 255 : b8);
+            g8 = g8 < 0 ? 0 : (g8 > 255 ? 255 : g8);
+            r8 = r8 < 0 ? 0 : (r8 > 255 ? 255 : r8);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            uint32_t pix = (uint32_t)b8 | ((uint32_t)g8 << 8) | ((uint32_t)r8 << 16) | 0xFF000000u;
+            memcpy(row + (size_t)x * 4u, &pix, 4u);
+#else
+            row[(size_t)x * 4u + 0u] = (uint8_t)b8;
+            row[(size_t)x * 4u + 1u] = (uint8_t)g8;
+            row[(size_t)x * 4u + 2u] = (uint8_t)r8;
+            row[(size_t)x * 4u + 3u] = 255u;
+#endif
         }
+    }
+
+    if (scratch != stack_scratch) {
+        free(scratch);
     }
 
     if (!ruled) return;
@@ -526,7 +774,7 @@ static int32_t raster_single_stroke(
         uint8_t sg = (uint8_t)((rgba >> 8) & 0xFFu);
         uint8_t sb = (uint8_t)((rgba >> 16) & 0xFFu);
         uint32_t sa = (rgba >> 24) & 0xFFu;
-        if (sa == 0u) sa = 242u; /* 0.95 default */
+        if (sa == 0u) sa = INK_ABSORPTION_ALPHA_U8;
 
         size_t stride = (size_t)W * 4u;
         for (int32_t k = 0; k < active_count; ++k) {
@@ -558,7 +806,7 @@ static int32_t raster_single_stroke(
                     if (c == 0u) continue;
                     uint32_t a = (c * sa + 127u) / 255u;
                     if (a == 0u) continue;
-                    blend_pixel_over(drow + (size_t)lx * 4u, sb, sg, sr, a);
+                    blend_pixel_multiply(drow + (size_t)lx * 4u, sb, sg, sr, a);
                     wrote_any = 1;
                 }
             }

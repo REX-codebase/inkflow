@@ -15,6 +15,59 @@ from .geometry import _hash_noise, stroke_length
 Color = Tuple[float, float, float]
 Point = Tuple[float, float]
 
+_INK_ABSORPTION_ALPHA = 130.0 / 255.0
+
+_PAPER_NOISE_LAYERS: Tuple[Tuple[int, int, float, int], ...] = (
+    (24, 24, 3.0, 0x9E3779B97F4A7C15),
+    (6, 6, 5.0, 0xBF58476D1CE4E5B9),
+    (3, 3, 3.4, 0x94D049BB133111EB),
+    (32, 2, 3.0, 0x517CC1B727220A95),
+    (2, 32, 2.6, 0x2545F4914F6CDD1D),
+)
+
+
+def _hash2d_grid(gw: int, gh: int, layer_seed: int) -> np.ndarray:
+    """Vectorized 2D SplitMix64 integer hash matching ``hash2d_value`` in inkflow_core.c."""
+    gx = np.arange(gw, dtype=np.uint64)[None, :]
+    gy = np.arange(gh, dtype=np.uint64)[:, None]
+    with np.errstate(over="ignore"):
+        h = np.uint64(layer_seed & 0xFFFFFFFFFFFFFFFF)
+        h = h ^ (gx * np.uint64(0x9E3779B97F4A7C15))
+        h = h ^ (gy * np.uint64(0xBF58476D1CE4E5B9))
+        h = (h ^ (h >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        h = (h ^ (h >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        h = h ^ (h >> np.uint64(31))
+    vals = (h >> np.uint64(40)).astype(np.float32)
+    return vals * np.float32(2.0 / 16777215.0) - np.float32(1.0)
+
+
+def _procedural_fiber_grain(W: int, H: int, seed: int) -> np.ndarray:
+    """Deterministic multi-scale smoothstep value noise + anisotropic rag fibers."""
+    grain = np.zeros((H, W), dtype=np.float32)
+    xs = np.arange(W, dtype=np.int32)
+    ys = np.arange(H, dtype=np.int32)
+    seed_u64 = int(seed) & 0xFFFFFFFFFFFFFFFF
+
+    for cw, ch, weight, salt in _PAPER_NOISE_LAYERS:
+        gw = (W - 1) // cw + 2
+        gh = (H - 1) // ch + 2
+        grid = _hash2d_grid(gw, gh, seed_u64 ^ salt)
+
+        gx = xs // cw
+        fx = (xs - gx * cw).astype(np.float32) / np.float32(cw)
+        sx = (fx * fx * (np.float32(3.0) - np.float32(2.0) * fx))[None, :]
+
+        gy = ys // ch
+        fy = (ys - gy * ch).astype(np.float32) / np.float32(ch)
+        sy = (fy * fy * (np.float32(3.0) - np.float32(2.0) * fy))[:, None]
+
+        # Interpolate vertically onto (H, gw), then horizontally onto (H, W)
+        row_interp = grid[gy, :] + sy * (grid[gy + 1, :] - grid[gy, :])
+        v0 = row_interp[:, gx]
+        v1 = row_interp[:, gx + 1]
+        grain += np.float32(weight) * (v0 + sx * (v1 - v0))
+    return grain
+
 
 def create_notebook_paper_surface(
     W: int = 1920,
@@ -25,18 +78,16 @@ def create_notebook_paper_surface(
     rule_spacing: Optional[int] = None,
     top_margin: Optional[int] = None,
 ) -> Tuple[cairo.ImageSurface, np.ndarray]:
-    """Warm rag-paper grain (#F4F1E8) with editorial vignette and resolution-scaled notebook ruling."""
-    rng = np.random.default_rng(seed)
+    """Warm rag-paper grain (#F4F1E8) with procedural cotton fibers, vignette, and notebook ruling."""
     base = np.zeros((H, W, 4), dtype=np.uint8)
-    grain = rng.normal(0.0, 2.2, (H, W, 1))
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    nx = (xx - W * 0.5) / max(1.0, W * 0.5)
-    ny = (yy - H * 0.5) / max(1.0, H * 0.5)
-    vig = 1.0 - 0.055 * np.clip(nx * nx + ny * ny, 0.0, 2.0)
+    grain = _procedural_fiber_grain(W, H, seed)
+    nx = (np.arange(W, dtype=np.float32) - W * 0.5) / max(1.0, W * 0.5)
+    ny = (np.arange(H, dtype=np.float32) - H * 0.5) / max(1.0, H * 0.5)
+    vig = 1.0 - 0.055 * np.clip(nx[None, :] * nx[None, :] + ny[:, None] * ny[:, None], 0.0, 2.0)
 
-    base[:, :, 0] = np.clip((232.0 + grain[:, :, 0]) * vig, 0, 255).astype(np.uint8)
-    base[:, :, 1] = np.clip((241.0 + grain[:, :, 0]) * vig, 0, 255).astype(np.uint8)
-    base[:, :, 2] = np.clip((244.0 + grain[:, :, 0]) * vig, 0, 255).astype(np.uint8)
+    base[:, :, 0] = np.clip(np.rint((232.0 + grain) * vig), 0, 255).astype(np.uint8)
+    base[:, :, 1] = np.clip(np.rint((241.0 + grain) * vig), 0, 255).astype(np.uint8)
+    base[:, :, 2] = np.clip(np.rint((244.0 + grain) * vig), 0, 255).astype(np.uint8)
     base[:, :, 3] = 255
 
     surf = cairo.ImageSurface.create_for_data(base, cairo.FORMAT_ARGB32, W, H, W * 4)
@@ -361,44 +412,16 @@ def draw_brush_strokes_progressive(
 ) -> Optional[Tuple[float, float, Color]]:
     """Draw calligraphic variable-pressure strokes up to ``progress`` in [0, 1].
 
-    Clips to the active strokes' tight bounding box and composites via a single
-    opaque Cairo group painted at 0.95 alpha so adjacent round-cap segments never
-    create darker overlap dots at joints while keeping 1080p rendering fast.
+    Each individual stroke is isolated in its own tightly clipped Cairo group and
+    composited onto the paper with ``cairo.OPERATOR_MULTIPLY`` so adjacent round-cap
+    segments within a stroke never create overlap beads at joints, paper grain shows
+    through inked interiors, and distinct crossing strokes darken naturally.
     """
     if progress <= 0.0 or not strokes:
         return None
     norm = [_normalize_stroke(s) for s in strokes]
     lengths = [max(1.0, stroke_length(pts)) for pts, _, _ in norm]
     target_len = min(1.0, progress) * sum(lengths)
-
-    # Compute tight clip bounds for the strokes we will draw
-    min_x = min_y = 1e9
-    max_x = max_y = -1e9
-    max_w = 2.4
-    acc_b = 0.0
-    for (pts, _, bw), slen in zip(norm, lengths):
-        if acc_b >= target_len:
-            break
-        if len(pts) >= 2:
-            if bw > max_w:
-                max_w = bw
-            for px, py in pts:
-                py_s = py - offset_y
-                if px < min_x: min_x = px
-                if px > max_x: max_x = px
-                if py_s < min_y: min_y = py_s
-                if py_s > max_y: max_y = py_s
-        acc_b += slen
-    if max_x < min_x:
-        return None
-
-    pad = max_w * 2.5 + 4.0
-    ctx.save()
-    ctx.rectangle(min_x - pad, min_y - pad, (max_x - min_x) + 2.0 * pad, (max_y - min_y) + 2.0 * pad)
-    ctx.clip()
-    ctx.push_group()
-    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
-    ctx.set_line_join(cairo.LINE_JOIN_ROUND)
 
     acc, active_tip = 0.0, None
     for (pts, color, base_width), slen in zip(norm, lengths):
@@ -410,10 +433,38 @@ def draw_brush_strokes_progressive(
         r, g, b = color
         draw_limit = slen if (acc + slen <= target_len) else (target_len - acc)
         is_partial = acc + slen > target_len
+
+        # Tight per-stroke bounding box for fast isolated group allocation
+        s_min_x = s_min_y = 1e9
+        s_max_x = s_max_y = -1e9
+        for px, py in pts:
+            py_s = py - offset_y
+            if px < s_min_x:
+                s_min_x = px
+            if px > s_max_x:
+                s_max_x = px
+            if py_s < s_min_y:
+                s_min_y = py_s
+            if py_s > s_max_y:
+                s_max_y = py_s
+        s_pad = max(base_width, 1.0) * 2.5 + 4.0
+
         cur = 0.0
         tip_x, tip_y = pts[0][0], pts[0][1] - offset_y
 
+        ctx.save()
+        ctx.rectangle(
+            s_min_x - s_pad,
+            s_min_y - s_pad,
+            (s_max_x - s_min_x) + 2.0 * s_pad,
+            (s_max_y - s_min_y) + 2.0 * s_pad,
+        )
+        ctx.clip()
+        ctx.push_group()
+        ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+        ctx.set_line_join(cairo.LINE_JOIN_ROUND)
         ctx.set_source_rgb(r, g, b)
+
         for i in range(len(pts) - 1):
             x0, y0 = pts[i][0], pts[i][1] - offset_y
             x1, y1 = pts[i + 1][0], pts[i + 1][1] - offset_y
@@ -438,14 +489,17 @@ def draw_brush_strokes_progressive(
             cur += seg
             if done:
                 break
+
+        ctx.pop_group_to_source()
+        ctx.set_operator(cairo.OPERATOR_MULTIPLY)
+        ctx.paint_with_alpha(_INK_ABSORPTION_ALPHA)
+        ctx.restore()
+
         if is_partial:
             active_tip = (tip_x, tip_y, color)
             break
         acc += slen
 
-    ctx.pop_group_to_source()
-    ctx.paint_with_alpha(0.95)
-    ctx.restore()
     return active_tip
 
 
