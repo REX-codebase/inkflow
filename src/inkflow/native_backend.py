@@ -20,6 +20,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -520,24 +522,180 @@ class _NibSprite:
         self.row_x1 = np.ascontiguousarray(rx1, dtype=np.int32)
 
 
-_NIB_CACHE: Dict[Tuple[str, int, int, int], _NibSprite] = {}
+_NIB_TILT_BINS = 15
+_NIB_LIFT_BINS = 5
+_NIB_CACHE_MAX = 256
+MAX_NIB_TILT = 0.24
+_NIB_TANGENT_LOOKBACK_PX = 18.0
+
+_NibAnchor = Tuple[float, float, str, Color]
+_NibCacheKey = Tuple[str, int, int, int, int, int]
+_NIB_CACHE: "OrderedDict[_NibCacheKey, _NibSprite]" = OrderedDict()
+_NIB_CACHE_LOCK = threading.Lock()
 
 
-def _bake_nib_sprite(kind: str, color: Color) -> _NibSprite:
-    key = (
+def _tilt_from_tangent(dx: float, dy: float) -> float:
+    if not (math.isfinite(dx) and math.isfinite(dy)):
+        return 0.0
+    dist = math.hypot(dx, dy)
+    if dist < 1e-5:
+        return 0.0
+    ux = dx / dist
+    uy = dy / dist
+    raw = 0.18 * uy - 0.14 * ux
+    return max(-MAX_NIB_TILT, min(MAX_NIB_TILT, raw))
+
+
+def _quantize_nib_pose(tilt: float, lift: float) -> Tuple[int, int, float, float]:
+    t = 0.0 if not math.isfinite(tilt) else max(-MAX_NIB_TILT, min(MAX_NIB_TILT, float(tilt)))
+    l = 0.0 if not math.isfinite(lift) else max(0.0, min(1.0, float(lift)))
+    tilt_bin = int(round(((t + MAX_NIB_TILT) / (2.0 * MAX_NIB_TILT)) * (_NIB_TILT_BINS - 1)))
+    tilt_bin = max(0, min(_NIB_TILT_BINS - 1, tilt_bin))
+    q_tilt = -MAX_NIB_TILT + (tilt_bin / (_NIB_TILT_BINS - 1)) * (2.0 * MAX_NIB_TILT)
+    lift_bin = int(round(l * (_NIB_LIFT_BINS - 1)))
+    lift_bin = max(0, min(_NIB_LIFT_BINS - 1, lift_bin))
+    q_lift = lift_bin / (_NIB_LIFT_BINS - 1)
+    return tilt_bin, lift_bin, q_tilt, q_lift
+
+
+def _extract_item_anchors(kind: str, payload: Any) -> Tuple[Optional[_NibAnchor], Optional[_NibAnchor]]:
+    if kind == "strokes":
+        start_a: Optional[_NibAnchor] = None
+        end_a: Optional[_NibAnchor] = None
+        for s in payload:
+            if isinstance(s, dict):
+                pts = s.get("pts", ())
+                col = s.get("color", INK)
+            else:
+                pts = s
+                col = INK
+            if len(pts) < 2:
+                continue
+            if start_a is None:
+                start_a = (float(pts[0][0]), float(pts[0][1]), "pen", col)
+            end_a = (float(pts[-1][0]), float(pts[-1][1]), "pen", col)
+        return (start_a, end_a)
+    if kind == "hl":
+        x0, y_mid, w, _h, col, _seed = payload
+        fx0, fy, fw = float(x0), float(y_mid), float(w)
+        return ((fx0, fy, "hl", col), (fx0 + fw, fy, "hl", col))
+    if kind == "art" and hasattr(payload, "paths") and getattr(payload, "paths"):
+        paths = payload.paths
+        x0 = float(payload.x0)
+        y0 = float(payload.y0)
+        p_first = paths[0]
+        p_last = paths[-1]
+        if len(p_first) >= 1 and len(p_last) >= 1:
+            return (
+                (x0 + float(p_first[0][0]), y0 + float(p_first[0][1]), "pen", INK),
+                (x0 + float(p_last[-1][0]), y0 + float(p_last[-1][1]), "pen", INK),
+            )
+    return (None, None)
+
+
+def _compute_glide_pose(
+    prev_end: Optional[_NibAnchor],
+    next_start: Optional[_NibAnchor],
+    prev_t1: float,
+    next_t0: float,
+    norm_t: float,
+) -> Optional[Tuple[float, float, str, Color, float, float]]:
+    if prev_end is None or next_start is None:
+        return None
+    gap_span = next_t0 - prev_t1
+    if gap_span <= 1e-9:
+        return None
+    x0, y0, prev_tool, prev_col = prev_end
+    x1, y1, next_tool, next_col = next_start
+    if not (math.isfinite(x0) and math.isfinite(y0) and math.isfinite(x1) and math.isfinite(y1)):
+        return None
+
+    u = max(0.0, min(1.0, (norm_t - prev_t1) / gap_span))
+    s = u * u * (3.0 - 2.0 * u)
+    one_m = 1.0 - s
+
+    dist = math.hypot(x1 - x0, y1 - y0)
+    arc_h = min(48.0, max(12.0, dist * 0.16)) if dist >= 1e-5 else 0.0
+    cx = 0.5 * (x0 + x1)
+    cy = 0.5 * (y0 + y1) - arc_h
+
+    gx = one_m * one_m * x0 + 2.0 * one_m * s * cx + s * s * x1
+    gy = one_m * one_m * y0 + 2.0 * one_m * s * cy + s * s * y1
+    tx = 2.0 * one_m * (cx - x0) + 2.0 * s * (x1 - cx)
+    ty = 2.0 * one_m * (cy - y0) + 2.0 * s * (y1 - cy)
+    tilt = _tilt_from_tangent(tx, ty)
+    lift = 4.0 * u * (1.0 - u)
+
+    if u < 0.5:
+        tool, col = prev_tool, prev_col
+    else:
+        tool, col = next_tool, next_col
+    return (gx, gy, tool, col, tilt, lift)
+
+
+def _sample_packed_stroke_point(packed: PackedStrokeBatch, stroke_idx: int, target_s: float) -> Tuple[float, float]:
+    v0 = int(packed.stroke_off[stroke_idx])
+    v1 = int(packed.stroke_off[stroke_idx + 1])
+    if v1 - v0 < 2:
+        return (float(packed.pts_x[v0]), float(packed.pts_y[v0]))
+    plen = packed.prefix_len[v0:v1]
+    if target_s <= 0.0:
+        return (float(packed.pts_x[v0]), float(packed.pts_y[v0]))
+    total = float(plen[-1])
+    if target_s >= total:
+        return (float(packed.pts_x[v1 - 1]), float(packed.pts_y[v1 - 1]))
+    idx = int(np.searchsorted(plen, target_s, side="right")) - 1
+    idx = max(0, min(v1 - v0 - 2, idx))
+    s0 = float(plen[idx])
+    s1 = float(plen[idx + 1])
+    seg = s1 - s0
+    if seg < 1e-5:
+        return (float(packed.pts_x[v0 + idx]), float(packed.pts_y[v0 + idx]))
+    frac = max(0.0, min(1.0, (target_s - s0) / seg))
+    x0 = float(packed.pts_x[v0 + idx])
+    y0 = float(packed.pts_y[v0 + idx])
+    x1 = float(packed.pts_x[v0 + idx + 1])
+    y1 = float(packed.pts_y[v0 + idx + 1])
+    return (x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac)
+
+
+def _sample_packed_stroke_tilt(packed: PackedStrokeBatch, stroke_idx: int, draw_limit: float) -> float:
+    if stroke_idx < 0 or stroke_idx >= packed.num_strokes:
+        return 0.0
+    v0 = int(packed.stroke_off[stroke_idx])
+    v1 = int(packed.stroke_off[stroke_idx + 1])
+    if v1 - v0 < 2:
+        return 0.0
+    total = float(packed.prefix_len[v1 - 1])
+    s_tip = min(float(draw_limit), total)
+    if s_tip < 1e-5:
+        return 0.0
+    s_back = max(0.0, s_tip - _NIB_TANGENT_LOOKBACK_PX)
+    tip_x, tip_y = _sample_packed_stroke_point(packed, stroke_idx, s_tip)
+    back_x, back_y = _sample_packed_stroke_point(packed, stroke_idx, s_back)
+    return _tilt_from_tangent(tip_x - back_x, tip_y - back_y)
+
+
+def _bake_nib_sprite(kind: str, color: Color, tilt: float = 0.0, lift: float = 0.0) -> _NibSprite:
+    tilt_bin, lift_bin, q_tilt, q_lift = _quantize_nib_pose(tilt, lift)
+    key: _NibCacheKey = (
         kind,
         max(0, min(255, int(round(color[0] * 255.0)))),
         max(0, min(255, int(round(color[1] * 255.0)))),
         max(0, min(255, int(round(color[2] * 255.0)))),
+        tilt_bin,
+        lift_bin,
     )
-    cached = _NIB_CACHE.get(key)
-    if cached is not None:
-        return cached
+    with _NIB_CACHE_LOCK:
+        cached = _NIB_CACHE.get(key)
+        if cached is not None:
+            _NIB_CACHE.move_to_end(key)
+            return cached
 
     if kind == "pen":
-        sw, sh, ax, ay = 256, 192, 24, 152
+        sw, sh, ax, ay = 280, 268, 36, 212
     else:
-        sw, sh, ax, ay = 240, 180, 24, 144
+        sw, sh, ax, ay = 264, 256, 36, 198
 
     bgra = np.zeros((sh, sw, 4), dtype=np.uint8)
     try:
@@ -547,16 +705,41 @@ def _bake_nib_sprite(kind: str, color: Color) -> _NibSprite:
         surf = cairo.ImageSurface.create_for_data(bgra, cairo.FORMAT_ARGB32, sw, sh, sw * 4)
         ctx = cairo.Context(surf)
         if kind == "pen":
-            draw_fountain_pen_nib(ctx, float(ax), float(ay), color=color)
+            draw_fountain_pen_nib(ctx, float(ax), float(ay), color=color, tilt=q_tilt, lift=q_lift)
         else:
-            draw_chisel_highlighter_nib(ctx, float(ax), float(ay), color=color)
+            draw_chisel_highlighter_nib(ctx, float(ax), float(ay), color=color, tilt=q_tilt, lift=q_lift)
         surf.flush()
     except Exception:
         # Pure-NumPy fallback nib when pycairo is absent
         yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
-        dx = xx - float(ax)
-        dy = yy - float(ay)
-        ang = 0.72 if kind == "pen" else 0.68
+
+        # 1. Dynamic drop shadow (premultiplied BGRA)
+        sh_dx = (12.0 if kind == "pen" else 14.0) + 10.0 * q_lift
+        sh_dy = 18.0 + 14.0 * q_lift
+        sh_ang = (0.66 if kind == "pen" else 0.62) - q_tilt
+        sca, ssa = math.cos(sh_ang), math.sin(sh_ang)
+        sdx = xx - (float(ax) + sh_dx)
+        sdy = yy - (float(ay) + sh_dy)
+        su = sdx * sca - sdy * ssa
+        sv = sdx * ssa + sdy * sca
+        sh_alpha = (0.16 if kind == "pen" else 0.14) * (1.0 - 0.55 * q_lift)
+        sa8 = max(0, min(255, int(round(sh_alpha * 255.0))))
+        if sa8 > 0:
+            if kind == "pen":
+                sh_mask = (su >= 0) & (su <= 185) & (np.abs(sv) <= 13.0)
+            else:
+                sh_mask = (su >= 0) & (su <= 175) & (np.abs(sv) <= 14.0)
+            bgra[sh_mask] = [
+                int(round(0.06 * sa8)),
+                int(round(0.08 * sa8)),
+                int(round(0.10 * sa8)),
+                sa8,
+            ]
+
+        # 2. Lifted & tilted nib body
+        dx = xx - (float(ax) - 4.0 * q_lift)
+        dy = yy - (float(ay) - 16.0 * q_lift)
+        ang = (0.72 if kind == "pen" else 0.68) - q_tilt
         ca, sa = math.cos(ang), math.sin(ang)
         u = dx * ca - dy * sa
         v = dx * sa + dy * ca
@@ -573,7 +756,11 @@ def _bake_nib_sprite(kind: str, color: Color) -> _NibSprite:
             bgra[body] = [b8, g8, r8, 255]
 
     sprite = _NibSprite(bgra, ax, ay)
-    _NIB_CACHE[key] = sprite
+    with _NIB_CACHE_LOCK:
+        _NIB_CACHE[key] = sprite
+        _NIB_CACHE.move_to_end(key)
+        while len(_NIB_CACHE) > _NIB_CACHE_MAX:
+            _NIB_CACHE.popitem(last=False)
     return sprite
 
 
@@ -612,6 +799,7 @@ class NativeWhiteboardScene:
 
         self.items = list(scheduled_items)
         self._packed: List[Any] = []
+        self._item_anchors: List[Tuple[Optional[_NibAnchor], Optional[_NibAnchor]]] = []
         for kind, payload, _, _ in self.items:
             if kind == "strokes":
                 self._packed.append(PackedStrokeBatch(payload))
@@ -619,6 +807,7 @@ class NativeWhiteboardScene:
                 self._packed.append(PackedPolyBatch(payload))
             else:
                 self._packed.append(payload)
+            self._item_anchors.append(_extract_item_anchors(kind, payload))
 
         self._paper_origin = np.ascontiguousarray(paper_buf[: self.H, : self.W, :])
         self.baked_buf = np.empty_like(self._paper_origin)
@@ -892,6 +1081,36 @@ class NativeWhiteboardScene:
         else:
             self._draw_packed_item(self._baked_ptr, idx, 1.0)
 
+    def _blit_nib(
+        self,
+        tool: str,
+        tx: float,
+        ty: float,
+        color: Color,
+        tilt: float = 0.0,
+        lift: float = 0.0,
+    ) -> None:
+        if not (math.isfinite(tx) and math.isfinite(ty)):
+            return
+        sprite = _bake_nib_sprite(tool, color, tilt=tilt, lift=lift)
+        dst_x = int(round(tx)) - sprite.anchor_x
+        dst_y = int(round(ty)) - sprite.anchor_y
+        if dst_x < self.W and dst_y < self.H and dst_x + sprite.w > 0 and dst_y + sprite.h > 0:
+            self._lib.inkflow_blit_sprite(
+                self._frame_ptr,
+                self.W,
+                self.H,
+                sprite.bgra.ctypes.data_as(_U8_P),
+                sprite.w,
+                sprite.h,
+                sprite.row_x0.ctypes.data_as(_I32_P),
+                sprite.row_x1.ctypes.data_as(_I32_P),
+                dst_x,
+                dst_y,
+                self._dirty_ptr,
+                self._num_dirty_words,
+            )
+
     def render_frame(self, norm_t: float, offset_y: float = 0.0) -> Tuple[np.ndarray, bool]:
         """Render frame at normalized scene time ``norm_t`` in [0, 1] using dirty-tile restore."""
         norm_t = max(0.0, min(1.0, float(norm_t)))
@@ -989,6 +1208,7 @@ class NativeWhiteboardScene:
         if active_kind is not None:
             tool: Optional[str] = None
             tip: Optional[Tuple[float, float, Color]] = None
+            active_tilt: float = 0.0
             if active_kind == "strokes":
                 if active_has_partial:
                     packed = self._packed[self._baked_up_to]
@@ -1000,6 +1220,8 @@ class NativeWhiteboardScene:
                         1,
                         active_partial_limit,
                     )
+                    if tip is not None:
+                        active_tilt = _sample_packed_stroke_tilt(packed, active_done, active_partial_limit)
             elif active_kind == "poly":
                 if active_has_partial:
                     packed = self._packed[self._baked_up_to]
@@ -1023,26 +1245,23 @@ class NativeWhiteboardScene:
 
             if tip is not None and tool in ("pen", "hl"):
                 is_drawing = True
-                tx, ty = tip[0], tip[1]
-                if math.isfinite(tx) and math.isfinite(ty):
-                    sprite = _bake_nib_sprite(tool, tip[2])
-                    dst_x = int(round(tx)) - sprite.anchor_x
-                    dst_y = int(round(ty)) - sprite.anchor_y
-                    if dst_x < self.W and dst_y < self.H and dst_x + sprite.w > 0 and dst_y + sprite.h > 0:
-                        self._lib.inkflow_blit_sprite(
-                            self._frame_ptr,
-                            self.W,
-                            self.H,
-                            sprite.bgra.ctypes.data_as(_U8_P),
-                            sprite.w,
-                            sprite.h,
-                            sprite.row_x0.ctypes.data_as(_I32_P),
-                            sprite.row_x1.ctypes.data_as(_I32_P),
-                            dst_x,
-                            dst_y,
-                            self._dirty_ptr,
-                            self._num_dirty_words,
-                        )
+                self._blit_nib(tool, tip[0], tip[1], tip[2], tilt=active_tilt, lift=0.0)
+        elif 0 < self._baked_up_to < len(self.items):
+            prev_idx = self._baked_up_to - 1
+            next_idx = self._baked_up_to
+            prev_kind, _, _, prev_t1 = self.items[prev_idx]
+            next_kind, _, next_t0, _ = self.items[next_idx]
+            if prev_kind != "poly" and next_kind != "poly":
+                glide = _compute_glide_pose(
+                    self._item_anchors[prev_idx][1],
+                    self._item_anchors[next_idx][0],
+                    prev_t1,
+                    next_t0,
+                    norm_t,
+                )
+                if glide is not None:
+                    gx, gy, g_tool, g_col, g_tilt, g_lift = glide
+                    self._blit_nib(g_tool, gx, gy, g_col, tilt=g_tilt, lift=g_lift)
 
         if self.viewport_h is not None:
             y0 = int(round(max(0.0, min(float(self.H - self.viewport_h), offset_y))))

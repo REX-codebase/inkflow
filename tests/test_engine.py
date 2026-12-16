@@ -1442,6 +1442,230 @@ class TestInkFlowEngine(unittest.TestCase):
             f"20 diagonal strokes ({ms_diag:.3f} ms/f) exceeded 1.5x of horizontal ({ms_horiz:.3f} ms/f)",
         )
 
+    def test_dynamic_nib_tilt_variation_and_zero_length_fallback(self):
+        import cairo
+        from inkflow import (
+            INK,
+            ROYAL,
+            HL_YELLOW,
+            draw_fountain_pen_nib,
+            draw_chisel_highlighter_nib,
+        )
+        from inkflow.native_backend import (
+            PackedStrokeBatch,
+            _sample_packed_stroke_tilt,
+            _tilt_from_tangent,
+            MAX_NIB_TILT,
+        )
+
+        # 1. Direct nib drawers respond visibly to tilt and lift
+        def render_nib(kind: str, tilt: float, lift: float) -> np.ndarray:
+            buf = np.full((260, 300, 4), 255, dtype=np.uint8)
+            surf = cairo.ImageSurface.create_for_data(buf, cairo.FORMAT_ARGB32, 300, 260, 300 * 4)
+            ctx = cairo.Context(surf)
+            if kind == "pen":
+                draw_fountain_pen_nib(ctx, 50.0, 200.0, color=ROYAL, tilt=tilt, lift=lift)
+            else:
+                draw_chisel_highlighter_nib(ctx, 50.0, 200.0, color=HL_YELLOW, tilt=tilt, lift=lift)
+            surf.flush()
+            return buf
+
+        for kind in ("pen", "hl"):
+            base = render_nib(kind, 0.0, 0.0)
+            tilted = render_nib(kind, MAX_NIB_TILT, 0.0)
+            lifted = render_nib(kind, 0.0, 1.0)
+            self.assertFalse(np.array_equal(base, tilted), f"{kind} nib did not change with tilt")
+            self.assertFalse(np.array_equal(base, lifted), f"{kind} nib did not change with lift")
+
+        # 2. Tangent-to-tilt varies smoothly across directions and returns 0.0 on zero-length / non-finite
+        t_right = _tilt_from_tangent(10.0, 0.0)
+        t_left = _tilt_from_tangent(-10.0, 0.0)
+        t_down = _tilt_from_tangent(0.0, 10.0)
+        t_up = _tilt_from_tangent(0.0, -10.0)
+        self.assertNotAlmostEqual(t_right, t_left, places=3)
+        self.assertNotAlmostEqual(t_down, t_up, places=3)
+        self.assertEqual(_tilt_from_tangent(0.0, 0.0), 0.0)
+        self.assertEqual(_tilt_from_tangent(float("nan"), 1.0), 0.0)
+        self.assertEqual(_tilt_from_tangent(float("inf"), 0.0), 0.0)
+
+        # 3. Zero-length stroke segment falls back to tilt = 0.0
+        zero_batch = PackedStrokeBatch([{"pts": [(120.0, 140.0), (120.0, 140.0)], "color": INK, "width": 2.5}])
+        self.assertEqual(_sample_packed_stroke_tilt(zero_batch, 0, 0.5), 0.0)
+
+        # 4. Directional strokes arriving at the same midpoint produce distinct nib poses on both backends
+        W, H = 400, 320
+        _, paper = create_notebook_paper_surface(W, H, ruled=False, seed=11)
+        cx, cy = 180.0, 200.0
+        dirs = {
+            "right": [(cx - 60.0 + k * 10.0, cy) for k in range(13)],
+            "left": [(cx + 60.0 - k * 10.0, cy) for k in range(13)],
+            "down": [(cx, cy - 60.0 + k * 10.0) for k in range(13)],
+            "up": [(cx, cy + 60.0 - k * 10.0) for k in range(13)],
+        }
+        for backend in ("cairo", "native"):
+            crops = {}
+            for name, pts in dirs.items():
+                items = [("strokes", [{"pts": pts, "color": ROYAL, "width": 2.4}], 0.0, 1.0)]
+                sc = IncrementalWhiteboardScene(paper, items, W=W, H=H, backend=backend)
+                frame, drawing = sc.render_frame(0.5)
+                self.assertTrue(drawing)
+                # Inspect upper-right region where the pen barrel sits (away from stroke ink)
+                crops[name] = frame[40:150, 210:340, :3].copy()
+            self.assertFalse(np.array_equal(crops["right"], crops["left"]), f"{backend}: right vs left nib identical")
+            self.assertFalse(np.array_equal(crops["down"], crops["up"]), f"{backend}: down vs up nib identical")
+
+        # 5. Non-finite coordinates skip blitting safely without raising
+        bad_strokes = [{"pts": [(float("nan"), 100.0), (float("inf"), 120.0)], "color": INK, "width": 2.4}]
+        for backend in ("cairo", "native"):
+            sc = IncrementalWhiteboardScene(paper, [("strokes", bad_strokes, 0.1, 0.9)], W=W, H=H, backend=backend)
+            f_bad, _ = sc.render_frame(0.5)
+            self.assertEqual(f_bad.shape, (H, W, 4))
+
+    def test_inter_item_glides_parity_and_edge_cases(self):
+        from inkflow import NativeWhiteboardScene, ROYAL, CRIMSON, HL_YELLOW
+
+        W, H = 640, 360
+        _, paper = create_notebook_paper_surface(W, H, ruled=True, seed=21)
+
+        s1 = [{"pts": [(80.0 + k * 12.0, 160.0 + (k % 3) * 4.0) for k in range(12)], "color": ROYAL, "width": 2.6}]
+        s2 = [{"pts": [(340.0, 240.0 - k * 10.0) for k in range(12)], "color": CRIMSON, "width": 2.6}]
+        hl_item = (80.0, 290.0, 220.0, 28.0, HL_YELLOW, 5)
+        poly_item = [{"pts": [(460.0, 80.0), (580.0, 80.0), (580.0, 160.0), (460.0, 160.0)], "mode": "alpha_over", "color": ROYAL, "alpha": 0.35}]
+
+        # Explicit wide gaps so we can sample midpoints cleanly:
+        # [0.05..0.20] s1, gap1 [0.20..0.30], [0.30..0.45] s2, gap2 [0.45..0.55], [0.55..0.65] poly, gap3 [0.65..0.75], [0.75..0.90] hl
+        items = [
+            ("strokes", s1, 0.05, 0.20),
+            ("strokes", s2, 0.30, 0.45),
+            ("poly", poly_item, 0.55, 0.65),
+            ("hl", hl_item, 0.75, 0.90),
+        ]
+
+        sc_cairo = IncrementalWhiteboardScene(paper, items, W=W, H=H, backend="cairo")
+        sc_native = IncrementalWhiteboardScene(paper, items, W=W, H=H, backend="native")
+
+        # Before first item (norm_t == 0.0): no glide, is_drawing == False, blank paper
+        fc0, dc0 = sc_cairo.render_frame(0.0)
+        fn0, dn0 = sc_native.render_frame(0.0)
+        self.assertFalse(dc0)
+        self.assertFalse(dn0)
+        self.assertTrue(np.array_equal(fc0, paper))
+        self.assertTrue(np.array_equal(fn0, paper))
+
+        # Active tilted stroke (t = 0.12): is_drawing == True, Cairo-native parity
+        fc_act, dc_act = sc_cairo.render_frame(0.12)
+        fn_act, dn_act = sc_native.render_frame(0.12)
+        self.assertTrue(dc_act)
+        self.assertTrue(dn_act)
+        diff_act = np.abs(fc_act[:, :, :3].astype(np.float32) - fn_act[:, :, :3].astype(np.float32)).mean()
+        self.assertLess(diff_act, 1.0, f"Active tilted stroke parity drift: {diff_act:.3f}")
+
+        # Midpoint of glide between s1 and s2 (t = 0.25): is_drawing == False, nib is visible, Cairo-native parity
+        fc_g, dc_g = sc_cairo.render_frame(0.25)
+        fn_g, dn_g = sc_native.render_frame(0.25)
+        self.assertFalse(dc_g)
+        self.assertFalse(dn_g)
+        # Baked-only reference (s1 completed, no glide)
+        sc_s1_only = IncrementalWhiteboardScene(paper, [("strokes", s1, 0.05, 0.20)], W=W, H=H, backend="native")
+        baked_s1, _ = sc_s1_only.render_frame(1.0)
+        self.assertFalse(np.array_equal(fn_g, baked_s1), "Expected gliding nib to be drawn during inter-item gap")
+        self.assertFalse(np.array_equal(fc_g, sc_cairo.baked_buf), "Expected Cairo gliding nib during inter-item gap")
+        diff_g = np.abs(fc_g[:, :, :3].astype(np.float32) - fn_g[:, :, :3].astype(np.float32)).mean()
+        self.assertLess(diff_g, 1.0, f"Inter-item glide parity drift: {diff_g:.3f}")
+
+        # Gap adjacent to poly mask (before poly at t = 0.50 and after poly at t = 0.70): glide skipped
+        fc_p1, dc_p1 = sc_cairo.render_frame(0.50)
+        fn_p1, dn_p1 = sc_native.render_frame(0.50)
+        self.assertFalse(dc_p1)
+        self.assertFalse(dn_p1)
+        self.assertTrue(np.array_equal(fc_p1, sc_cairo.baked_buf), "Cairo should skip glide before poly item")
+        self.assertTrue(np.array_equal(fn_p1, sc_native.baked_buf), "Native should skip glide before poly item")
+
+        fc_p2, dc_p2 = sc_cairo.render_frame(0.70)
+        fn_p2, dn_p2 = sc_native.render_frame(0.70)
+        self.assertFalse(dc_p2)
+        self.assertFalse(dn_p2)
+        self.assertTrue(np.array_equal(fc_p2, sc_cairo.baked_buf), "Cairo should skip glide after poly item")
+        self.assertTrue(np.array_equal(fn_p2, sc_native.baked_buf), "Native should skip glide after poly item")
+
+        # After last item (norm_t == 1.0): no glide, is_drawing == False
+        fc_end, dc_end = sc_cairo.render_frame(1.0)
+        fn_end, dn_end = sc_native.render_frame(1.0)
+        self.assertFalse(dc_end)
+        self.assertFalse(dn_end)
+        self.assertTrue(np.array_equal(fc_end, sc_cairo.baked_buf))
+        self.assertTrue(np.array_equal(fn_end, sc_native.baked_buf))
+
+        # Bit-exact backwards seek into both active tilted stroke and inter-item glide
+        sc_seek = NativeWhiteboardScene(paper, items, W=W, H=H)
+        ref_act = sc_seek.render_frame(0.12)[0].copy()
+        ref_glide = sc_seek.render_frame(0.25)[0].copy()
+        sc_seek.render_frame(0.95)
+        self.assertTrue(np.array_equal(ref_glide, sc_seek.render_frame(0.25)[0]))
+        self.assertTrue(np.array_equal(ref_act, sc_seek.render_frame(0.12)[0]))
+
+    def test_quantized_nib_cache_bins_lru_and_numpy_fallback(self):
+        import builtins
+        from unittest import mock
+        from inkflow.native_backend import (
+            _NIB_CACHE,
+            _NIB_CACHE_MAX,
+            _NIB_LIFT_BINS,
+            _NIB_TILT_BINS,
+            _bake_nib_sprite,
+        )
+
+        self.assertEqual(_NIB_TILT_BINS, 15)
+        self.assertEqual(_NIB_LIFT_BINS, 5)
+
+        saved_cache = list(_NIB_CACHE.items())
+        try:
+            _NIB_CACHE.clear()
+
+            # 1. Quantization maps continuous (tilt, lift) into 15 x 5 bins with 6-tuple keys
+            for i in range(40):
+                tilt = -0.4 + 0.8 * (i / 39.0)
+                for j in range(12):
+                    lift = -0.1 + 1.2 * (j / 11.0)
+                    _bake_nib_sprite("pen", ROYAL, tilt=tilt, lift=lift)
+
+            self.assertEqual(len(_NIB_CACHE), _NIB_TILT_BINS * _NIB_LIFT_BINS)
+            for key in _NIB_CACHE:
+                self.assertEqual(len(key), 6)
+                kind, r8, g8, b8, t_bin, l_bin = key
+                self.assertEqual(kind, "pen")
+                self.assertTrue(0 <= t_bin < _NIB_TILT_BINS)
+                self.assertTrue(0 <= l_bin < _NIB_LIFT_BINS)
+
+            # 2. LRU cap bounds _NIB_CACHE size
+            _NIB_CACHE.clear()
+            for idx in range(_NIB_CACHE_MAX + 32):
+                col = ((idx % 256) / 255.0, ((idx * 3) % 256) / 255.0, ((idx * 7) % 256) / 255.0)
+                _bake_nib_sprite("pen", col, tilt=0.0, lift=0.0)
+            self.assertLessEqual(len(_NIB_CACHE), _NIB_CACHE_MAX)
+
+            # 3. Pure-NumPy fallback applies tilt and lift when cairo is unavailable
+            _NIB_CACHE.clear()
+            real_import = builtins.__import__
+
+            def fake_import(name, *args, **kwargs):
+                if name == "cairo":
+                    raise ImportError("simulated missing pycairo")
+                return real_import(name, *args, **kwargs)
+
+            with mock.patch("builtins.__import__", side_effect=fake_import):
+                for kind in ("pen", "hl"):
+                    sp_base = _bake_nib_sprite(kind, ROYAL, tilt=0.0, lift=0.0)
+                    sp_tilt = _bake_nib_sprite(kind, ROYAL, tilt=0.24, lift=0.0)
+                    sp_lift = _bake_nib_sprite(kind, ROYAL, tilt=0.0, lift=1.0)
+                    self.assertGreater(int(sp_base.bgra[:, :, 3].sum()), 0)
+                    self.assertFalse(np.array_equal(sp_base.bgra, sp_tilt.bgra))
+                    self.assertFalse(np.array_equal(sp_base.bgra, sp_lift.bgra))
+        finally:
+            _NIB_CACHE.clear()
+            for k, v in saved_cache:
+                _NIB_CACHE[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
