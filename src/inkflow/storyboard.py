@@ -12,7 +12,7 @@ import numpy as np
 
 from ._ffmpeg import build_ffmpeg_command, validate_local_input_path, validate_local_output_path
 from .layout import NotebookCanvas, _smoothstep
-from .scene import IncrementalWhiteboardScene
+from .scene import CadenceProfile, IncrementalWhiteboardScene, resolve_cadence
 
 
 @dataclass(frozen=True)
@@ -46,7 +46,8 @@ class StoryboardEntry:
     duration_s: Optional[float] = None
     hold_end_s: float = 0.5
     speed: float = 1.0
-    glyph_px_per_sec: float = 380.0
+    glyph_px_per_sec: Optional[float] = None
+    cadence: Optional[Union[str, CadenceProfile]] = None
     offset_y_fn: Optional[Callable[[float], float]] = None
     audio_path: Optional[Union[str, Path]] = None
     transition_after: Optional[Transition] = None
@@ -135,10 +136,12 @@ class Storyboard:
         width: Optional[int] = None,
         height: Optional[int] = None,
         fps: int = 30,
+        cadence: Optional[Union[str, CadenceProfile]] = None,
     ) -> None:
         self.width = width
         self.height = height
         self.fps = int(fps)
+        self.cadence = resolve_cadence(cadence) if cadence is not None else None
         self.entries: List[StoryboardEntry] = []
         if items:
             for obj in items:
@@ -157,7 +160,8 @@ class Storyboard:
         duration_s: Optional[float] = None,
         hold_end_s: float = 0.5,
         speed: float = 1.0,
-        glyph_px_per_sec: float = 380.0,
+        glyph_px_per_sec: Optional[float] = None,
+        cadence: Optional[Union[str, CadenceProfile]] = None,
         offset_y_fn: Optional[Callable[[float], float]] = None,
         audio_path: Optional[Union[str, Path]] = None,
         transition: Optional[Transition] = None,
@@ -170,6 +174,7 @@ class Storyboard:
                 hold_end_s=hold_end_s,
                 speed=speed,
                 glyph_px_per_sec=glyph_px_per_sec,
+                cadence=cadence,
                 offset_y_fn=offset_y_fn,
                 audio_path=audio_path,
                 transition_after=transition,
@@ -191,7 +196,11 @@ class Storyboard:
             if entry.speed <= 0.0:
                 raise ValueError(f"speed must be > 0, got {entry.speed}")
             if isinstance(entry.source, NotebookCanvas):
-                sc, rec_dur, auto_oy = entry.source.build_scene(glyph_px_per_sec=entry.glyph_px_per_sec)
+                eff_cadence = entry.cadence if entry.cadence is not None else self.cadence
+                sc, rec_dur, auto_oy = entry.source.build_scene(
+                    glyph_px_per_sec=entry.glyph_px_per_sec,
+                    cadence=eff_cadence,
+                )
                 dur = (rec_dur if entry.duration_s is None else entry.duration_s) / entry.speed
                 oy_fn = entry.offset_y_fn if entry.offset_y_fn is not None else auto_oy
             else:

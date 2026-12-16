@@ -10,16 +10,22 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 import numpy as np
 
 from .geometry import curved_arrow_strokes, hand_box_strokes, hand_underline_strokes
-from .glyphs import build_handwriting_strokes, measure_line_width
+from .glyphs import build_handwriting_strokes, build_handwriting_word_chunks, measure_line_width
 from .mathjax import Anchor, BBox, build_mathjax_strokes, measure_mathjax_bbox, measure_mathjax_width
 from .native_backend import create_notebook_paper_native, native_available
 from .palette import CRIMSON, HL_YELLOW, INK
-from .scene import IncrementalWhiteboardScene, schedule_by_speed
+from .scene import (
+    CadenceProfile,
+    IncrementalWhiteboardScene,
+    _resolve_item_durations,
+    resolve_cadence,
+    schedule_by_speed,
+)
 from .surface import create_notebook_paper_surface
 
 Color = Tuple[float, float, float]
 Point = Tuple[float, float]
-RawItem = Tuple[str, Any]
+RawItem = Tuple[Any, ...]
 
 
 class LayoutBox(dict):
@@ -170,8 +176,11 @@ class _FlowRegion:
     def _next_seed(self, seed: Optional[int]) -> int:
         return self._root._alloc_seed(seed)
 
-    def _emit_item(self, kind: str, payload: Any) -> None:
-        self._root._items.append((kind, payload))
+    def _emit_item(self, kind: str, payload: Any, meta: Optional[Dict[str, Any]] = None) -> None:
+        if meta:
+            self._root._items.append((kind, payload, meta))
+        else:
+            self._root._items.append((kind, payload))
 
     def space(self, px: float = 24.0) -> "_FlowRegion":
         """Advance the vertical flow cursor by ``px`` pixels."""
@@ -211,7 +220,7 @@ class _FlowRegion:
         strokes, w_real, anchors = build_mathjax_strokes(
             text, x=x, y=y_place, size=eff_size, color=color, width=sw, seed=sd
         )
-        self._emit_item("strokes", strokes)
+        self._emit_item("strokes", strokes, {"font_size": eff_size, "role": "text"})
 
         y_bot = y_place + bb.bottom
         if underline or double_underline:
@@ -219,7 +228,7 @@ class _FlowRegion:
             ul_strokes = hand_underline_strokes(
                 x, x + w_real, ul_y, color=color, width=max(1.8, sw * 0.72), double=double_underline, seed=sd + 13
             )
-            self._emit_item("strokes", ul_strokes)
+            self._emit_item("strokes", ul_strokes, {"role": "graphic", "base_px_per_sec": 680.0})
             y_bot = ul_y + (8.0 if double_underline else 3.0)
 
         self.cursor_y = y_bot + gap
@@ -262,7 +271,7 @@ class _FlowRegion:
         strokes, w_real, anchors = build_mathjax_strokes(
             full_expr, x=x, y=y_place, size=eff_size, color=color, width=sw, seed=sd
         )
-        self._emit_item("strokes", strokes)
+        self._emit_item("strokes", strokes, {"font_size": eff_size, "role": "math"})
 
         box = LayoutBox(x, y_place + bb.top, x + w_real, y_place + bb.bottom, anchors=anchors)
         self.cursor_y = box.bottom + gap
@@ -289,10 +298,15 @@ class _FlowRegion:
         max_x = self.x_start
         cur_y = y0
 
+        emitted_line = False
         for idx, line in enumerate(lines):
             if not line:
+                if emitted_line:
+                    self._emit_item("pause", {"kind": "line", "count": 1})
                 cur_y += size * line_height * 0.6
                 continue
+            if emitted_line:
+                self._emit_item("pause", {"kind": "line", "count": 1})
             lw = measure_line_width(line, size=size)
             eff_size = size
             if lw > self.max_w and lw > 1e-6:
@@ -306,10 +320,12 @@ class _FlowRegion:
                     "hl",
                     (lx - pad_x, cur_y + eff_size * 0.52, lw + 2.0 * pad_x, eff_size * 1.08, hl_col, sd + idx),
                 )
-            st = build_handwriting_strokes(
+            chunks = build_handwriting_word_chunks(
                 line, x=lx, y=cur_y, size=eff_size, color=color, width=sw, seed=sd + idx * 17
             )
-            self._emit_item("strokes", st)
+            for chunk_kind, chunk_payload, chunk_meta in chunks:
+                self._emit_item(chunk_kind, chunk_payload, chunk_meta)
+            emitted_line = True
             min_x = min(min_x, lx)
             max_x = max(max_x, lx + lw)
             cur_y += eff_size * line_height
@@ -335,7 +351,11 @@ class _FlowRegion:
         by = inner_box.y0 - pad_y
         bw = inner_box.width + 2.0 * pad_x
         bh = inner_box.height + 2.0 * pad_y
-        self._emit_item("strokes", hand_box_strokes(bx, by, bw, bh, color=color, width=width, seed=sd))
+        self._emit_item(
+            "strokes",
+            hand_box_strokes(bx, by, bw, bh, color=color, width=width, seed=sd),
+            {"role": "graphic", "base_px_per_sec": 620.0},
+        )
         self.cursor_y = max(self.cursor_y, by + bh + 12.0)
         return LayoutBox(bx, by, bx + bw, by + bh)
 
@@ -356,7 +376,7 @@ class _FlowRegion:
         eff_bend = curvature if curvature is not None else bend
         p0, p1 = _resolve_arrow_endpoints(start, end)
         st = curved_arrow_strokes(p0, p1, bend=eff_bend, color=color, width=width, seed=sd)
-        self._emit_item("strokes", st)
+        self._emit_item("strokes", st, {"role": "graphic", "base_px_per_sec": 680.0})
 
         if label:
             mx = 0.5 * (p0[0] + p1[0])
@@ -376,7 +396,7 @@ class _FlowRegion:
                 width=max(1.5, width * 0.8),
                 seed=sd + 7,
             )
-            self._emit_item("strokes", lst)
+            self._emit_item("strokes", lst, {"font_size": label_size, "role": "text"})
 
         return LayoutBox(min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1]))
 
@@ -472,12 +492,14 @@ class NotebookCanvas(_FlowRegion):
         margin_left: Optional[float] = None,
         margin_right: Optional[float] = None,
         margin_top: Optional[float] = None,
+        cadence: Union[str, CadenceProfile] = "natural",
     ) -> None:
         self.width = int(width)
         self.height = int(height)
         self.ruled = bool(ruled)
         self.seed = int(seed)
         self.backend = backend
+        self.cadence = resolve_cadence(cadence)
 
         scale = self.height / 1080.0
         self._rule_margin_x = max(24, int(round(92 * scale)))
@@ -554,16 +576,25 @@ class NotebookCanvas(_FlowRegion):
 
     def build_scene(
         self,
-        glyph_px_per_sec: float = 380.0,
-        hl_px_per_sec: float = 800.0,
-        poly_sec: float = 0.18,
-        art_sec: float = 3.5,
-        gap_sec: float = 0.06,
+        glyph_px_per_sec: Optional[float] = None,
+        hl_px_per_sec: Optional[float] = None,
+        poly_sec: Optional[float] = None,
+        art_sec: Optional[float] = None,
+        gap_sec: Optional[float] = None,
+        cadence: Optional[Union[str, CadenceProfile]] = None,
     ) -> Tuple[IncrementalWhiteboardScene, float, Optional[Callable[[float], float]]]:
-        """Compile the layout into an ``IncrementalWhiteboardScene`` with speed-based timing and auto-pan."""
+        """Compile the layout into an ``IncrementalWhiteboardScene`` with cadence-based timing and auto-pan."""
         total_h = self.total_height
         paper = self._create_paper(total_h)
         viewport_h = self.height if total_h > self.height else None
+
+        eff_cadence: Optional[Union[str, CadenceProfile]]
+        if cadence is not None:
+            eff_cadence = resolve_cadence(cadence)
+        elif glyph_px_per_sec is not None:
+            eff_cadence = None
+        else:
+            eff_cadence = self.cadence
 
         # Insert clean pause gaps across page breaks so camera pan completes before drawing starts on the next page
         if len(self._pages) <= 1 or not self._items:
@@ -574,6 +605,7 @@ class NotebookCanvas(_FlowRegion):
                 poly_sec=poly_sec,
                 art_sec=art_sec,
                 gap_sec=gap_sec,
+                cadence=eff_cadence,
             )
             scene = IncrementalWhiteboardScene(
                 paper, sched, W=self.width, H=total_h, viewport_h=viewport_h, backend=self.backend
@@ -581,17 +613,15 @@ class NotebookCanvas(_FlowRegion):
             return scene, max(0.5, dur_s), None
 
         # Multi-page scheduling: reserve explicit pan windows between pages
-        sched_base, base_dur = schedule_by_speed(
+        resolved = _resolve_item_durations(
             self._items,
             glyph_px_per_sec=glyph_px_per_sec,
             hl_px_per_sec=hl_px_per_sec,
             poly_sec=poly_sec,
             art_sec=art_sec,
             gap_sec=gap_sec,
-            t_start=0.0,
-            t_end=1.0,
+            cadence=eff_cadence,
         )
-        item_durs = [max(0.02, (t1 - t0) * base_dur) for _, _, t0, t1 in sched_base]
         break_map = {idx: (py, pdur) for py, idx, pdur in self._pages[1:]}
 
         cur_t = 0.08
@@ -599,7 +629,7 @@ class NotebookCanvas(_FlowRegion):
         pan_segments: List[Tuple[float, float, float, float]] = []  # (t_pan_start, t_pan_end, y_from, y_to)
         cur_page_y = 0.0
 
-        for idx, ((kind, payload), dur) in enumerate(zip(self._items, item_durs)):
+        for idx, (kind, payload, dur, gb) in enumerate(resolved):
             if idx in break_map:
                 next_y, pan_dur = break_map[idx]
                 t_pan_0 = cur_t + 0.12
@@ -607,8 +637,12 @@ class NotebookCanvas(_FlowRegion):
                 pan_segments.append((t_pan_0, t_pan_1, cur_page_y, next_y))
                 cur_page_y = next_y
                 cur_t = t_pan_1 + 0.08
+                gb = 0.0
+            if dur <= 0.0:
+                continue
+            cur_t += gb
             abs_items.append((kind, payload, cur_t, cur_t + dur))
-            cur_t += dur + gap_sec
+            cur_t += dur
 
         # Handle trailing page_break with no items after it
         if len(self._items) in break_map:
@@ -663,11 +697,12 @@ class NotebookCanvas(_FlowRegion):
         duration_s: Optional[float] = None,
         hold_end_s: float = 1.2,
         colors: int = 128,
-        glyph_px_per_sec: float = 380.0,
+        glyph_px_per_sec: Optional[float] = None,
         speed: float = 1.0,
+        cadence: Optional[Union[str, CadenceProfile]] = None,
     ) -> Path:
         """Render the full auto-laid-out (and auto-panned) notebook to GIF."""
-        scene, rec_dur, offset_y_fn = self.build_scene(glyph_px_per_sec=glyph_px_per_sec)
+        scene, rec_dur, offset_y_fn = self.build_scene(glyph_px_per_sec=glyph_px_per_sec, cadence=cadence)
         return scene.render_gif(
             out_path,
             fps=fps,
@@ -686,11 +721,12 @@ class NotebookCanvas(_FlowRegion):
         hold_end_s: float = 1.0,
         crf: int = 18,
         audio_path: Optional[Union[str, Path]] = None,
-        glyph_px_per_sec: float = 380.0,
+        glyph_px_per_sec: Optional[float] = None,
         speed: float = 1.0,
+        cadence: Optional[Union[str, CadenceProfile]] = None,
     ) -> Path:
         """Render the full auto-laid-out (and auto-panned) notebook to H.264 MP4."""
-        scene, rec_dur, offset_y_fn = self.build_scene(glyph_px_per_sec=glyph_px_per_sec)
+        scene, rec_dur, offset_y_fn = self.build_scene(glyph_px_per_sec=glyph_px_per_sec, cadence=cadence)
         return scene.render_mp4(
             out_path,
             fps=fps,

@@ -25,7 +25,7 @@ from .doodles import (
     build_verdict_strokes,
 )
 from .geometry import curved_arrow_strokes, hand_box_strokes, hand_line_stroke, hand_underline_strokes
-from .glyphs import build_handwriting_strokes, measure_line_width
+from .glyphs import build_handwriting_strokes, build_handwriting_word_chunks, measure_line_width
 from .ingest import (
     MAX_IMAGE_PIXELS,
     MAX_PDF_PAGES,
@@ -46,7 +46,7 @@ from .layout import _smoothstep, _wrap_text_lines
 from .mathjax import build_mathjax_strokes, measure_mathjax_bbox, measure_mathjax_width
 from .palette import CRIMSON, HL_BLUE, HL_GREEN, HL_PINK, HL_YELLOW, INK, ROYAL, SEPIA, TEAL
 from .roast_audio import RoastAudioTrack, SFX
-from .scene import IncrementalWhiteboardScene, _strokes_total_px
+from .scene import CadenceProfile, IncrementalWhiteboardScene, _resolve_pause_seconds, _strokes_total_px, resolve_cadence
 
 Color = Tuple[float, float, float]
 RawItem = Tuple[str, Any]
@@ -116,6 +116,7 @@ class WebpageCanvas:
         seed: int = 42,
         backend: str = "auto",
         max_stage_height: int = MAX_STAGE_HEIGHT,
+        cadence: Union[str, CadenceProfile] = "natural",
     ) -> None:
         if aspect not in ("16:9", "9:16"):
             raise ValueError(f"aspect must be '16:9' or '9:16', got {aspect!r}")
@@ -128,6 +129,7 @@ class WebpageCanvas:
         self.seed = int(seed)
         self.backend = backend
         self.max_stage_height = int(max_stage_height)
+        self.cadence = resolve_cadence(cadence)
         self._seed_ctr = seed * 100 + 7
 
         if aspect == "16:9":
@@ -388,13 +390,35 @@ class WebpageCanvas:
         note_color: Color = INK,
         arrow_color: Color = CRIMSON,
         text_size: Optional[float] = None,
-        speed_px: float = 420.0,
+        speed_px: Optional[float] = None,
     ) -> None:
         sd = self._next_seed()
         ts = float(text_size) if text_size is not None else (28.0 if self.aspect == "16:9" else 34.0)
         lines = _wrap_text_lines(note, size=ts, max_w=self.margin_w - 20.0)
         line_h = ts * 1.42
         block_h = max(ts, len(lines) * line_h)
+        eff_text_speed = float(speed_px) if speed_px is not None else self.cadence.text_px_per_sec(ts)
+        line_pause_s = self.cadence.pause_duration("line")
+
+        def _append_line_chunks(
+            target_list: List[Tuple[str, Any, float]],
+            ln: str,
+            lx: float,
+            ly: float,
+            sw: float,
+            line_seed: int,
+        ) -> None:
+            chunks = build_handwriting_word_chunks(
+                ln, x=lx, y=ly, size=ts, color=note_color, width=sw, seed=line_seed
+            )
+            for chunk_kind, chunk_payload, _ in chunks:
+                if chunk_kind == "pause":
+                    p_dur = _resolve_pause_seconds(chunk_payload, self.cadence)
+                    if p_dur > 0.0:
+                        target_list.append(("pause", chunk_payload, p_dur))
+                else:
+                    px = _strokes_total_px(chunk_payload)
+                    target_list.append(("strokes", chunk_payload, max(0.04, px / eff_text_speed)))
 
         if self.aspect == "16:9":
             y0 = self._route_margin_y(0.5 * (union[1] + union[3]), block_h)
@@ -403,32 +427,39 @@ class WebpageCanvas:
             arr_start = (min(self.stage_w - 14.0, union[2] + 10.0), 0.5 * (union[1] + union[3]))
             arr_end = (x0 - 16.0, y0 + ts * 0.55)
             arr_st = curved_arrow_strokes(arr_start, arr_end, bend=-0.22, color=arrow_color, width=2.6, seed=sd)
-            beat.doc_items.append(("strokes", arr_st, max(0.18, _strokes_total_px(arr_st) / 680.0)))
+            arr_speed = self.cadence.graphic_px_per_sec(680.0)
+            beat.doc_items.append(("strokes", arr_st, max(0.18, _strokes_total_px(arr_st) / arr_speed)))
 
-            all_st = []
+            emitted_line = False
+            sw = max(2.0, ts * 0.082)
             for li, ln in enumerate(lines):
-                all_st.extend(
-                    build_handwriting_strokes(
-                        ln, x=x0, y=y0 + li * line_h, size=ts, color=note_color, width=max(2.0, ts * 0.082), seed=sd + li * 11
-                    )
-                )
-            beat.doc_items.append(("strokes", all_st, max(0.22, _strokes_total_px(all_st) / speed_px)))
+                if not ln:
+                    if emitted_line and line_pause_s > 0.0:
+                        beat.doc_items.append(("pause", {"kind": "line", "count": 1}, line_pause_s))
+                    continue
+                if emitted_line and line_pause_s > 0.0:
+                    beat.doc_items.append(("pause", {"kind": "line", "count": 1}, line_pause_s))
+                _append_line_chunks(beat.doc_items, ln, x0, y0 + li * line_h, sw, sd + li * 11)
+                emitted_line = True
         else:
             # 9:16 bottom Roast Pad (cleared per beat for crisp mobile legibility)
             self._pad_cursor_y = 66.0
             beat.clear_pad = True
             y0 = self._route_margin_y(0.0, block_h)
             x0 = self.margin_x0
-            all_st = []
+            emitted_line = False
+            sw = max(2.4, ts * 0.088)
             for li, ln in enumerate(lines):
+                if not ln:
+                    if emitted_line and line_pause_s > 0.0:
+                        beat.pad_items.append(("pause", {"kind": "line", "count": 1}, line_pause_s))
+                    continue
+                if emitted_line and line_pause_s > 0.0:
+                    beat.pad_items.append(("pause", {"kind": "line", "count": 1}, line_pause_s))
                 lw = measure_line_width(ln, size=ts)
                 lx = x0 + max(0.0, 0.5 * (self.margin_w - lw))
-                all_st.extend(
-                    build_handwriting_strokes(
-                        ln, x=lx, y=y0 + li * line_h, size=ts, color=note_color, width=max(2.4, ts * 0.088), seed=sd + li * 11
-                    )
-                )
-            beat.pad_items.append(("strokes", all_st, max(0.24, _strokes_total_px(all_st) / speed_px)))
+                _append_line_chunks(beat.pad_items, ln, lx, y0 + li * line_h, sw, sd + li * 11)
+                emitted_line = True
 
     # ------------------------------------------------------------------
     # Annotation & Roast DSL (Specs 01, 02, 04, 05, 06)
@@ -498,11 +529,9 @@ class WebpageCanvas:
             beat.sfx_cues.append((0.0, SFX.VINE_THUD, 0.95))
 
         st = build_circle_loop_strokes(*union, color=color, width=3.2, seed=self._next_seed())
-        beat.doc_items.append(("strokes", st, max(0.26, _strokes_total_px(st) / 620.0)))
+        beat.doc_items.append(("strokes", st, max(0.26, _strokes_total_px(st) / self.cadence.graphic_px_per_sec(620.0))))
         if note:
-            self._add_margin_note_to_beat(
-                beat, union, note, note_color=note_color, arrow_color=color, speed_px=240.0 if pause_s > 0 else 420.0
-            )
+            self._add_margin_note_to_beat(beat, union, note, note_color=note_color, arrow_color=color)
         self._beats.append(beat)
         return union
 
@@ -519,9 +548,10 @@ class WebpageCanvas:
         union = self._union_rect(rects)
         beat = _BeatRecord(target_cx=0.5 * (union[0] + union[2]), target_cy=0.5 * (union[1] + union[3]))
         sd = self._next_seed()
+        ul_speed = self.cadence.graphic_px_per_sec(720.0)
         for idx, (x0, _, x1, y1) in enumerate(rects):
             st = hand_underline_strokes(x0, x1, y1 + 3.0, color=color, width=2.8, double=double, seed=sd + idx)
-            beat.doc_items.append(("strokes", st, max(0.18, _strokes_total_px(st) / 720.0)))
+            beat.doc_items.append(("strokes", st, max(0.18, _strokes_total_px(st) / ul_speed)))
         if note:
             self._add_margin_note_to_beat(beat, union, note, arrow_color=color)
         self._beats.append(beat)
@@ -550,13 +580,14 @@ class WebpageCanvas:
         sd = self._next_seed()
         if sfx is not None:
             beat.sfx_cues.append((0.0, sfx, 0.9))
+        strike_speed = self.cadence.graphic_px_per_sec(780.0)
         for idx, (x0, y0, x1, y1) in enumerate(rects):
             ym = 0.5 * (y0 + y1)
             st = hand_line_stroke((x0 - 4.0, ym), (x1 + 4.0, ym), color=color, width=3.2, seed=sd + idx)
-            beat.doc_items.append(("strokes", st, max(0.16, _strokes_total_px(st) / 780.0)))
+            beat.doc_items.append(("strokes", st, max(0.16, _strokes_total_px(st) / strike_speed)))
         if replacement:
             rep_note = f'"{replacement}"' if not note else f'"{replacement}" — {note}'
-            self._add_margin_note_to_beat(beat, union, rep_note, note_color=color, arrow_color=color, speed_px=340.0)
+            self._add_margin_note_to_beat(beat, union, rep_note, note_color=color, arrow_color=color)
         elif note:
             self._add_margin_note_to_beat(beat, union, note, arrow_color=color)
         self._beats.append(beat)
@@ -588,14 +619,15 @@ class WebpageCanvas:
             beat.sfx_cues.append((0.0, SFX.RAGE_SCRATCH, 0.95))
 
         sd = self._next_seed()
+        rage_speed = self.cadence.graphic_px_per_sec(1250.0)
         for idx, r in enumerate(rects):
             st = build_rage_scribble_strokes(*r, color=color, width=3.2, passes=3, seed=sd + idx * 7)
             # Fast frantic velocity (1,250 px/s per Spec 05)
-            beat.doc_items.append(("strokes", st, max(0.20, _strokes_total_px(st) / 1250.0)))
+            beat.doc_items.append(("strokes", st, max(0.20, _strokes_total_px(st) / rage_speed)))
 
         if replacement:
             rep_txt = f"-> {replacement}" if not note else f"-> {replacement}\n{note}"
-            self._add_margin_note_to_beat(beat, union, rep_txt, note_color=color, arrow_color=color, speed_px=320.0)
+            self._add_margin_note_to_beat(beat, union, rep_txt, note_color=color, arrow_color=color)
         elif note:
             self._add_margin_note_to_beat(beat, union, note, note_color=color, arrow_color=color)
         self._beats.append(beat)
@@ -634,12 +666,12 @@ class WebpageCanvas:
                 width=2.5,
                 seed=sd,
             )
-            beat.doc_items.append(("strokes", arr, max(0.18, _strokes_total_px(arr) / 680.0)))
+            beat.doc_items.append(("strokes", arr, max(0.18, _strokes_total_px(arr) / self.cadence.graphic_px_per_sec(680.0))))
             if highlight:
                 hl_c = HL_BLUE if highlight is True else highlight
                 beat.doc_items.append(("hl", (x0 - 8.0, bb.y_mid(y_place), bb.width + 16.0, bb.height + 10.0, hl_c, sd), 0.22))
             st, _, _ = build_mathjax_strokes(expr, x=x0, y=y_place, size=eff_sz, color=color, width=max(1.8, eff_sz * 0.075), seed=sd)
-            beat.doc_items.append(("strokes", st, max(0.30, _strokes_total_px(st) / 420.0)))
+            beat.doc_items.append(("strokes", st, max(0.30, _strokes_total_px(st) / self.cadence.text_px_per_sec(eff_sz))))
         else:
             self._pad_cursor_y = 74.0
             beat.clear_pad = True
@@ -650,7 +682,7 @@ class WebpageCanvas:
                 hl_c = HL_BLUE if highlight is True else highlight
                 beat.pad_items.append(("hl", (x0 - 8.0, bb.y_mid(y_place), bb.width + 16.0, bb.height + 10.0, hl_c, sd), 0.22))
             st, _, _ = build_mathjax_strokes(expr, x=x0, y=y_place, size=eff_sz, color=color, width=max(2.0, eff_sz * 0.08), seed=sd)
-            beat.pad_items.append(("strokes", st, max(0.30, _strokes_total_px(st) / 420.0)))
+            beat.pad_items.append(("strokes", st, max(0.30, _strokes_total_px(st) / self.cadence.text_px_per_sec(eff_sz))))
 
         self._beats.append(beat)
         return union
@@ -669,7 +701,7 @@ class WebpageCanvas:
         beat = _BeatRecord(target_cx=0.5 * (union[0] + union[2]), target_cy=0.5 * (union[1] + union[3]))
         bx = min(self.stage_w - 28.0, union[2] + 16.0)
         st = build_curly_brace_strokes(bx, union[1] - 4.0, union[3] + 4.0, side="right", color=color, seed=self._next_seed())
-        beat.doc_items.append(("strokes", st, max(0.22, _strokes_total_px(st) / 560.0)))
+        beat.doc_items.append(("strokes", st, max(0.22, _strokes_total_px(st) / self.cadence.graphic_px_per_sec(560.0))))
         if note:
             self._add_margin_note_to_beat(beat, union, note, note_color=color, arrow_color=color)
         self._beats.append(beat)
@@ -739,13 +771,13 @@ class WebpageCanvas:
             cy = y0 + eff_sz * 0.5
             beat.target_cy = max(beat.target_cy, cy)
             st = build_doodle_strokes(kind, cx=cx, cy=cy, size=eff_sz, color=color, accent=accent, level=level, label=label, text=text, seed=sd)
-            beat.doc_items.append(("strokes", st, max(0.32, _strokes_total_px(st) / 620.0)))
+            beat.doc_items.append(("strokes", st, max(0.32, _strokes_total_px(st) / self.cadence.graphic_px_per_sec(620.0))))
         else:
             y0 = self._route_margin_y(0.0, eff_sz + 24.0)
             cx = self.width * 0.5
             cy = y0 + eff_sz * 0.5
             st = build_doodle_strokes(kind, cx=cx, cy=cy, size=eff_sz, color=color, accent=accent, level=level, label=label, text=text, seed=sd)
-            beat.pad_items.append(("strokes", st, max(0.32, _strokes_total_px(st) / 620.0)))
+            beat.pad_items.append(("strokes", st, max(0.32, _strokes_total_px(st) / self.cadence.graphic_px_per_sec(620.0))))
 
         self._beats.append(beat)
         return union
@@ -805,11 +837,11 @@ class WebpageCanvas:
         if self.aspect == "16:9":
             y0 = self._route_margin_y(0.5 * (union[1] + union[3]), 64.0)
             st = build_verdict_strokes(passed, cx=self.margin_x0 + 48.0, cy=y0 + 32.0, label=label, size=34.0, seed=sd)
-            beat.doc_items.append(("strokes", st, max(0.24, _strokes_total_px(st) / 560.0)))
+            beat.doc_items.append(("strokes", st, max(0.24, _strokes_total_px(st) / self.cadence.graphic_px_per_sec(560.0))))
         else:
             y0 = self._route_margin_y(0.0, 64.0)
             st = build_verdict_strokes(passed, cx=self.margin_x0 + 120.0, cy=y0 + 32.0, label=label, size=38.0, seed=sd)
-            beat.pad_items.append(("strokes", st, max(0.24, _strokes_total_px(st) / 560.0)))
+            beat.pad_items.append(("strokes", st, max(0.24, _strokes_total_px(st) / self.cadence.graphic_px_per_sec(560.0))))
         self._beats.append(beat)
         return union
 
@@ -859,12 +891,16 @@ class WebpageCanvas:
                 cur_pad_group = []
 
             draw_start_t = cur_t
-            for kind, payload, dur in beat.doc_items:
+            n_doc = len(beat.doc_items)
+            for idx, (kind, payload, dur) in enumerate(beat.doc_items):
                 abs_doc.append((kind, payload, cur_t, cur_t + dur))
-                cur_t += dur + 0.05
-            for kind, payload, dur in beat.pad_items:
+                next_is_pause = (idx + 1 < n_doc and beat.doc_items[idx + 1][0] == "pause")
+                cur_t += dur + (0.0 if (kind == "pause" or next_is_pause) else 0.05)
+            n_pad = len(beat.pad_items)
+            for idx, (kind, payload, dur) in enumerate(beat.pad_items):
                 cur_pad_group.append((kind, payload, cur_t, cur_t + dur))
-                cur_t += dur + 0.05
+                next_is_pause = (idx + 1 < n_pad and beat.pad_items[idx + 1][0] == "pause")
+                cur_t += dur + (0.0 if (kind == "pause" or next_is_pause) else 0.05)
             draw_end_t = cur_t
 
             # Schedule SFX cues locked to exact beat timing
@@ -1304,6 +1340,7 @@ class RoastCanvas(WebpageCanvas):
         seed: int = 42,
         backend: str = "auto",
         max_stage_height: int = MAX_STAGE_HEIGHT,
+        cadence: Union[str, CadenceProfile] = "natural",
     ) -> None:
         super().__init__(
             doc_bgra=doc_bgra,
@@ -1315,4 +1352,5 @@ class RoastCanvas(WebpageCanvas):
             seed=seed,
             backend=backend,
             max_stage_height=max_stage_height,
+            cadence=cadence,
         )

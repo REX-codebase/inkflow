@@ -324,3 +324,101 @@ def build_handwriting_strokes(
                     all_strokes.append(wobbled)
             cx += adv * size * 1.02
     return all_strokes
+
+
+_CLAUSE_PUNCT = frozenset({",", ";", ":"})
+_SENTENCE_PUNCT = frozenset({".", "!", "?"})
+
+
+def build_handwriting_word_chunks(
+    text: str,
+    x: float,
+    y: float,
+    size: float = 28,
+    slant: float = -0.09,
+    line_height: float = 1.42,
+    seed: int = 10,
+    angle_deg: float = 0.0,
+    color: Color = INK,
+    width: float = 2.4,
+) -> List[Tuple[str, Any, Dict[str, Any]]]:
+    """Build word-level handwriting stroke chunks interspersed with pause items.
+
+    Produces identical glyph coordinates, baseline jitter, and wobble seeds as
+    :func:`build_handwriting_strokes`, while splitting words at space boundaries
+    and emitting ``("pause", {"kind": ...}, {})`` items for spaces, clause/sentence
+    punctuation, and line breaks.
+    """
+    items: List[Tuple[str, Any, Dict[str, Any]]] = []
+    rad = math.radians(angle_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    lines = text.split("\n")
+    emitted_any_word = False
+
+    for li, line in enumerate(lines):
+        if li > 0 and emitted_any_word:
+            items.append(("pause", {"kind": "line", "count": 1}, {}))
+
+        cx, cy = 0.0, li * size * line_height
+        cur_strokes: List[StrokeDict] = []
+        last_nonspace_ch = ""
+        space_run = 0
+        word_idx_on_line = 0
+
+        def _flush_word() -> None:
+            nonlocal cur_strokes, word_idx_on_line, emitted_any_word
+            if cur_strokes:
+                items.append((
+                    "strokes",
+                    cur_strokes,
+                    {
+                        "font_size": float(size),
+                        "role": "text",
+                        "no_gap_before": word_idx_on_line > 0,
+                    },
+                ))
+                cur_strokes = []
+                word_idx_on_line += 1
+                emitted_any_word = True
+
+        for ci, ch in enumerate(line):
+            adv, g_strokes = GLYPHS.get(ch, GLYPHS.get(ch.upper(), GLYPHS[' ']))
+            dy_b = _hash_noise(ci * 3.1 + li * 11, seed) * size * 0.022
+
+            if ch == " ":
+                if cur_strokes:
+                    _flush_word()
+                space_run += 1
+                cx += adv * size * 1.02
+                continue
+
+            if space_run > 0 and word_idx_on_line > 0:
+                if last_nonspace_ch in _SENTENCE_PUNCT:
+                    items.append(("pause", {"kind": "sentence", "count": 1}, {}))
+                elif last_nonspace_ch in _CLAUSE_PUNCT:
+                    items.append(("pause", {"kind": "clause", "count": 1}, {}))
+                else:
+                    items.append(("pause", {"kind": "word", "count": space_run}, {}))
+                space_run = 0
+
+            for si, st in enumerate(g_strokes):
+                raw = []
+                for px, py in st:
+                    lx = cx + (px + (0.5 - py) * slant) * size
+                    ly = cy + py * size + dy_b
+                    raw.append((x + lx * ca - ly * sa, y + lx * sa + ly * ca))
+                sm = catmull_rom_chain(raw, 4) if len(raw) >= 3 else raw
+                wobbled = add_hand_wobble(sm, 0.26, seed + ci * 7 + si)
+                cur_strokes.append({"pts": wobbled, "color": color, "width": width})
+
+            last_nonspace_ch = ch
+            cx += adv * size * 1.02
+
+        if cur_strokes:
+            _flush_word()
+            if last_nonspace_ch in _SENTENCE_PUNCT:
+                items.append(("pause", {"kind": "sentence", "count": 1}, {}))
+            elif last_nonspace_ch in _CLAUSE_PUNCT:
+                items.append(("pause", {"kind": "clause", "count": 1}, {}))
+
+    return items

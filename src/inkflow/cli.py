@@ -11,7 +11,7 @@ from typing import Optional, Sequence
 from .palette import COLOR_MAP, HL_YELLOW, INK
 from .mathjax import build_mathjax_strokes, measure_mathjax_bbox
 from .surface import create_notebook_paper_surface
-from .scene import IncrementalWhiteboardScene, schedule_sequential
+from .scene import CADENCE_PRESETS, IncrementalWhiteboardScene, schedule_by_speed, schedule_sequential
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
@@ -31,18 +31,22 @@ def _cmd_render(args: argparse.Namespace) -> int:
 
     raw_items = []
     if args.highlight:
-        raw_items.append(("hl", (x - 8, bb.y_mid(y), bb.width + 16, max(28, bb.height + 12), HL_YELLOW, 5), 0.7))
-    raw_items.append(("strokes", strokes, 3.0))
+        raw_items.append(("hl", (x - 8, bb.y_mid(y), bb.width + 16, max(28, bb.height + 12), HL_YELLOW, 5)))
+    raw_items.append(("strokes", strokes, {"font_size": args.size, "role": "math"}))
 
-    scene = IncrementalWhiteboardScene(paper, schedule_sequential(raw_items), W=W, H=H)
+    cadence = getattr(args, "cadence", "natural")
+    sched, rec_dur = schedule_by_speed(raw_items, cadence=cadence)
+    duration_s = max(0.1, rec_dur) if args.duration is None else args.duration
+
+    scene = IncrementalWhiteboardScene(paper, sched, W=W, H=H)
     out = Path(args.output)
     ext = out.suffix.lower()
     if ext == ".png":
         scene.render_png(out, norm_t=1.0)
     elif ext == ".mp4":
-        scene.render_mp4(out, fps=args.fps, duration_s=args.duration, hold_end_s=args.hold, audio_path=args.audio)
+        scene.render_mp4(out, fps=args.fps, duration_s=duration_s, hold_end_s=args.hold, audio_path=args.audio)
     else:
-        scene.render_gif(out, fps=args.fps, duration_s=args.duration, hold_end_s=args.hold)
+        scene.render_gif(out, fps=args.fps, duration_s=duration_s, hold_end_s=args.hold)
     print(f"Wrote {out} ({out.stat().st_size / 1024:.1f} KB)")
     return 0
 
@@ -128,7 +132,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_render.add_argument("--highlight", action="store_true", help="Sweep a yellow highlighter behind the expression")
     p_render.add_argument("--plain", action="store_true", help="Disable notebook ruling lines")
     p_render.add_argument("--fps", type=int, default=18)
-    p_render.add_argument("--duration", type=float, default=3.0)
+    p_render.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="Animation duration in seconds (auto-calculated from expression length when omitted)",
+    )
+    p_render.add_argument(
+        "--cadence",
+        default="natural",
+        choices=sorted(CADENCE_PRESETS.keys()),
+        help="Writing cadence preset (default: natural)",
+    )
     p_render.add_argument("--hold", type=float, default=1.2)
     p_render.add_argument("--audio", default=None, help="Optional audio track to mux when outputting .mp4")
     p_render.set_defaults(func=_cmd_render)
