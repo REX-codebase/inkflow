@@ -53,6 +53,12 @@ from .native_backend import (
     create_notebook_paper_native,
     native_available,
 )
+from .kinematics import (
+    KinematicProfile,
+    KinematicState,
+    KinematicTimeline,
+    compile_stroke_kinematics,
+)
 from .scene import (
     schedule_sequential,
     schedule_by_speed,
@@ -195,6 +201,10 @@ __all__ = [
     "IncrementalWhiteboardScene",
     "NativeWhiteboardScene",
     "PackedStrokeBatch",
+    "KinematicProfile",
+    "KinematicState",
+    "KinematicTimeline",
+    "compile_stroke_kinematics",
     "native_available",
     "Camera25D",
     "dashed_stroke",

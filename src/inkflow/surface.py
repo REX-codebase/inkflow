@@ -11,6 +11,7 @@ import numpy as np
 
 from .palette import INK, HL_YELLOW
 from .geometry import _hash_noise, stroke_length
+from .kinematics import KinematicTimeline, compile_stroke_kinematics
 
 Color = Tuple[float, float, float]
 Point = Tuple[float, float]
@@ -358,6 +359,9 @@ def draw_brush_strokes_progressive(
     strokes: Sequence[Any],
     progress: float,
     offset_y: float = 0.0,
+    *,
+    timing: str = "kinematic",
+    kinematics: Optional[KinematicTimeline] = None,
 ) -> Optional[Tuple[float, float, Color]]:
     """Draw calligraphic variable-pressure strokes up to ``progress`` in [0, 1].
 
@@ -367,19 +371,22 @@ def draw_brush_strokes_progressive(
     """
     if progress <= 0.0 or not strokes:
         return None
-    norm = [_normalize_stroke(s) for s in strokes]
-    lengths = [max(1.0, stroke_length(pts)) for pts, _, _ in norm]
-    target_len = min(1.0, progress) * sum(lengths)
+    norm = [n for n in (_normalize_stroke(s) for s in strokes) if len(n[0]) >= 2]
+    if not norm:
+        return None
 
-    # Compute tight clip bounds for the strokes we will draw
-    min_x = min_y = 1e9
-    max_x = max_y = -1e9
-    max_w = 2.4
-    acc_b = 0.0
-    for (pts, _, bw), slen in zip(norm, lengths):
-        if acc_b >= target_len:
-            break
-        if len(pts) >= 2:
+    timeline = kinematics if kinematics is not None else compile_stroke_kinematics(strokes, timing=timing)
+    state = timeline.resolve(progress)
+    draw_end = state.done_count + (1 if state.active_stroke >= 0 else 0)
+
+    active_tip: Optional[Tuple[float, float, Color]] = None
+    if draw_end > 0:
+        # Compute tight clip bounds for the strokes we will draw
+        min_x = min_y = 1e9
+        max_x = max_y = -1e9
+        max_w = 2.4
+        for idx in range(draw_end):
+            pts, _, bw = norm[idx]
             if bw > max_w:
                 max_w = bw
             for px, py in pts:
@@ -388,64 +395,59 @@ def draw_brush_strokes_progressive(
                 if px > max_x: max_x = px
                 if py_s < min_y: min_y = py_s
                 if py_s > max_y: max_y = py_s
-        acc_b += slen
-    if max_x < min_x:
-        return None
 
-    pad = max_w * 2.5 + 4.0
-    ctx.save()
-    ctx.rectangle(min_x - pad, min_y - pad, (max_x - min_x) + 2.0 * pad, (max_y - min_y) + 2.0 * pad)
-    ctx.clip()
-    ctx.push_group()
-    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
-    ctx.set_line_join(cairo.LINE_JOIN_ROUND)
+        if max_x >= min_x:
+            pad = max_w * 2.5 + 4.0
+            ctx.save()
+            ctx.rectangle(min_x - pad, min_y - pad, (max_x - min_x) + 2.0 * pad, (max_y - min_y) + 2.0 * pad)
+            ctx.clip()
+            ctx.push_group()
+            ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+            ctx.set_line_join(cairo.LINE_JOIN_ROUND)
 
-    acc, active_tip = 0.0, None
-    for (pts, color, base_width), slen in zip(norm, lengths):
-        if acc >= target_len:
-            break
-        if len(pts) < 2:
-            acc += slen
-            continue
-        r, g, b = color
-        draw_limit = slen if (acc + slen <= target_len) else (target_len - acc)
-        is_partial = acc + slen > target_len
-        cur = 0.0
-        tip_x, tip_y = pts[0][0], pts[0][1] - offset_y
+            for idx in range(draw_end):
+                pts, color, base_width = norm[idx]
+                slen = float(timeline.stroke_len[idx])
+                is_partial = idx == state.active_stroke
+                draw_limit = state.partial_limit if is_partial else slen
+                r, g, b = color
+                cur = 0.0
+                tip_x, tip_y = pts[0][0], pts[0][1] - offset_y
 
-        ctx.set_source_rgb(r, g, b)
-        for i in range(len(pts) - 1):
-            x0, y0 = pts[i][0], pts[i][1] - offset_y
-            x1, y1 = pts[i + 1][0], pts[i + 1][1] - offset_y
-            seg = math.hypot(x1 - x0, y1 - y0)
-            if seg < 1e-5:
-                continue
-            done = cur + seg > draw_limit
-            if done:
-                frac = max(0.0, (draw_limit - cur) / seg)
-                x1, y1 = x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac
-            tip_x, tip_y = x1, y1
-            t_along = (cur + seg * 0.5) / max(1.0, slen)
-            w = (
-                base_width
-                * (0.68 + 0.42 * (math.sin(min(1.0, max(0.05, t_along)) * math.pi) ** 0.35))
-                * (1.0 + 0.32 * max(0.0, (y1 - y0) / (seg + 1e-5)))
-            )
-            ctx.set_line_width(w)
-            ctx.move_to(x0, y0)
-            ctx.line_to(x1, y1)
-            ctx.stroke()
-            cur += seg
-            if done:
-                break
-        if is_partial:
-            active_tip = (tip_x, tip_y, color)
-            break
-        acc += slen
+                ctx.set_source_rgb(r, g, b)
+                for i in range(len(pts) - 1):
+                    x0, y0 = pts[i][0], pts[i][1] - offset_y
+                    x1, y1 = pts[i + 1][0], pts[i + 1][1] - offset_y
+                    seg = math.hypot(x1 - x0, y1 - y0)
+                    if seg < 1e-5:
+                        continue
+                    done = is_partial and (cur + seg > draw_limit)
+                    if done:
+                        frac = max(0.0, (draw_limit - cur) / seg)
+                        x1, y1 = x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac
+                    tip_x, tip_y = x1, y1
+                    t_along = (cur + seg * 0.5) / max(1.0, slen)
+                    w = (
+                        base_width
+                        * (0.68 + 0.42 * (math.sin(min(1.0, max(0.05, t_along)) * math.pi) ** 0.35))
+                        * (1.0 + 0.32 * max(0.0, (y1 - y0) / (seg + 1e-5)))
+                    )
+                    ctx.set_line_width(w)
+                    ctx.move_to(x0, y0)
+                    ctx.line_to(x1, y1)
+                    ctx.stroke()
+                    cur += seg
+                    if done:
+                        break
+                if is_partial:
+                    active_tip = (tip_x, tip_y, color)
 
-    ctx.pop_group_to_source()
-    ctx.paint_with_alpha(0.95)
-    ctx.restore()
+            ctx.pop_group_to_source()
+            ctx.paint_with_alpha(0.95)
+            ctx.restore()
+
+    if state.is_lift and state.tip_x is not None and state.tip_y is not None:
+        active_tip = (state.tip_x, state.tip_y - offset_y, state.tip_color or INK)
     return active_tip
 
 
