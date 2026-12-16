@@ -27,6 +27,7 @@ import numpy as np
 
 from ._ffmpeg import build_ffmpeg_command
 from .palette import INK
+from .stroke_profile import compute_stroke_profile
 
 Color = Tuple[float, float, float]
 Point = Tuple[float, float]
@@ -405,44 +406,18 @@ class PackedStrokeBatch:
                 pts = s
                 col = INK
                 bw = 2.4
-            n = len(pts)
-            if n < 2:
+            if len(pts) < 2:
                 continue
 
-            seg_lens: List[float] = []
-            acc = 0.0
-            local_plen = [0.0]
-            for i in range(n - 1):
-                dx = float(pts[i + 1][0]) - float(pts[i][0])
-                dy = float(pts[i + 1][1]) - float(pts[i][1])
-                seg = math.hypot(dx, dy)
-                seg_lens.append(seg)
-                acc += seg
-                local_plen.append(acc)
+            sub_pts, local_plen, local_r, eff_len = compute_stroke_profile(pts, bw)
+            if len(sub_pts) < 2:
+                continue
 
-            eff_len = max(1.0, acc)
-            # Compute pressure-tapered half-width per segment, then average onto vertices
-            seg_r: List[float] = []
-            for i in range(n - 1):
-                seg = seg_lens[i]
-                dy = float(pts[i + 1][1]) - float(pts[i][1])
-                t_along = (local_plen[i] + seg * 0.5) / eff_len
-                t_c = min(1.0, max(0.05, t_along))
-                w = bw * (0.68 + 0.42 * (math.sin(t_c * math.pi) ** 0.35)) * (
-                    1.0 + 0.32 * max(0.0, dy / (seg + 1e-5))
-                )
-                seg_r.append(0.5 * w)
-
-            for i in range(n):
-                xs.append(float(pts[i][0]))
-                ys.append(float(pts[i][1]))
+            for i, (px, py) in enumerate(sub_pts):
+                xs.append(px)
+                ys.append(py)
                 plens.append(local_plen[i])
-                if i == 0:
-                    rs.append(seg_r[0])
-                elif i == n - 1:
-                    rs.append(seg_r[-1])
-                else:
-                    rs.append(0.5 * (seg_r[i - 1] + seg_r[i]))
+                rs.append(local_r[i])
 
             offs.append(len(xs))
             rgbas.append(_color_to_rgba_u32(col, 242))

@@ -749,7 +749,8 @@ def _emit_tall_delim(
             (x + w * 0.52, y_bot - h * 0.05),
             (x + w * 0.84, y_bot),
         ]
-        pts = catmull_rom_chain(ctrl, 4)
+        pts = catmull_rom_chain(add_hand_wobble(ctrl, 0.35, seed), 4)
+        return [{"pts": pts, "color": color, "width": sw}]
     elif ch == '}':
         ctrl = [
             (x + w * 0.16, y_top),
@@ -760,7 +761,8 @@ def _emit_tall_delim(
             (x + w * 0.48, y_bot - h * 0.05),
             (x + w * 0.16, y_bot),
         ]
-        pts = catmull_rom_chain(ctrl, 4)
+        pts = catmull_rom_chain(add_hand_wobble(ctrl, 0.35, seed), 4)
+        return [{"pts": pts, "color": color, "width": sw}]
     elif ch == '|':
         xm = x + w * 0.50
         pts = [(xm, y_top + h * (k / 10.0)) for k in range(11)]

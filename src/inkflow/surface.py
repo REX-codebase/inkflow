@@ -11,6 +11,7 @@ import numpy as np
 
 from .palette import INK, HL_YELLOW
 from .geometry import _hash_noise, stroke_length
+from .stroke_profile import compute_stroke_profile
 
 Color = Tuple[float, float, float]
 Point = Tuple[float, float]
@@ -368,7 +369,16 @@ def draw_brush_strokes_progressive(
     if progress <= 0.0 or not strokes:
         return None
     norm = [_normalize_stroke(s) for s in strokes]
-    lengths = [max(1.0, stroke_length(pts)) for pts, _, _ in norm]
+    profiles = []
+    lengths = []
+    for pts, color, bw in norm:
+        if len(pts) >= 2:
+            sub_pts, plen, radii, eff_len = compute_stroke_profile(pts, bw)
+            profiles.append((sub_pts, plen, radii, color, bw))
+            lengths.append(eff_len)
+        else:
+            profiles.append((list(pts), [], [], color, bw))
+            lengths.append(1.0)
     target_len = min(1.0, progress) * sum(lengths)
 
     # Compute tight clip bounds for the strokes we will draw
@@ -376,13 +386,14 @@ def draw_brush_strokes_progressive(
     max_x = max_y = -1e9
     max_w = 2.4
     acc_b = 0.0
-    for (pts, _, bw), slen in zip(norm, lengths):
+    for (sub_pts, _, radii, _, bw), slen in zip(profiles, lengths):
         if acc_b >= target_len:
             break
-        if len(pts) >= 2:
-            if bw > max_w:
-                max_w = bw
-            for px, py in pts:
+        if len(sub_pts) >= 2:
+            peak_w = max(bw, (max(radii) * 2.0) if radii else bw)
+            if peak_w > max_w:
+                max_w = peak_w
+            for px, py in sub_pts:
                 py_s = py - offset_y
                 if px < min_x: min_x = px
                 if px > max_x: max_x = px
@@ -401,41 +412,41 @@ def draw_brush_strokes_progressive(
     ctx.set_line_join(cairo.LINE_JOIN_ROUND)
 
     acc, active_tip = 0.0, None
-    for (pts, color, base_width), slen in zip(norm, lengths):
+    for (sub_pts, plen, radii, color, _), slen in zip(profiles, lengths):
         if acc >= target_len:
             break
-        if len(pts) < 2:
+        if len(sub_pts) < 2:
             acc += slen
             continue
         r, g, b = color
         draw_limit = slen if (acc + slen <= target_len) else (target_len - acc)
         is_partial = acc + slen > target_len
-        cur = 0.0
-        tip_x, tip_y = pts[0][0], pts[0][1] - offset_y
+        tip_x, tip_y = sub_pts[0][0], sub_pts[0][1] - offset_y
 
         ctx.set_source_rgb(r, g, b)
-        for i in range(len(pts) - 1):
-            x0, y0 = pts[i][0], pts[i][1] - offset_y
-            x1, y1 = pts[i + 1][0], pts[i + 1][1] - offset_y
-            seg = math.hypot(x1 - x0, y1 - y0)
+        for i in range(len(sub_pts) - 1):
+            cur = plen[i]
+            if cur >= draw_limit:
+                break
+            nxt = plen[i + 1]
+            seg = nxt - cur
             if seg < 1e-5:
                 continue
-            done = cur + seg > draw_limit
+            x0, y0 = sub_pts[i][0], sub_pts[i][1] - offset_y
+            x1, y1 = sub_pts[i + 1][0], sub_pts[i + 1][1] - offset_y
+            r0 = radii[i]
+            r1 = radii[i + 1]
+            done = nxt > draw_limit
             if done:
-                frac = max(0.0, (draw_limit - cur) / seg)
-                x1, y1 = x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac
+                frac = max(0.0, min(1.0, (draw_limit - cur) / seg))
+                x1 = x0 + (x1 - x0) * frac
+                y1 = y0 + (y1 - y0) * frac
+                r1 = r0 + (r1 - r0) * frac
             tip_x, tip_y = x1, y1
-            t_along = (cur + seg * 0.5) / max(1.0, slen)
-            w = (
-                base_width
-                * (0.68 + 0.42 * (math.sin(min(1.0, max(0.05, t_along)) * math.pi) ** 0.35))
-                * (1.0 + 0.32 * max(0.0, (y1 - y0) / (seg + 1e-5)))
-            )
-            ctx.set_line_width(w)
+            ctx.set_line_width(r0 + r1)
             ctx.move_to(x0, y0)
             ctx.line_to(x1, y1)
             ctx.stroke()
-            cur += seg
             if done:
                 break
         if is_partial:

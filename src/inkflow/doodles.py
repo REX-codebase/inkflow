@@ -129,8 +129,8 @@ def build_curly_brace_strokes(
         (x + sgn * bw * 0.55, y1 - h * 0.06),
         (x, y1),
     ]
-    pts = catmull_rom_chain(ctrl, 5)
-    return [{"pts": add_hand_wobble(pts, 0.55, seed), "color": color, "width": width}]
+    pts = catmull_rom_chain(add_hand_wobble(ctrl, 0.55, seed), 5)
+    return [{"pts": pts, "color": color, "width": width}]
 
 
 def build_stamp_strokes(
@@ -336,31 +336,27 @@ def build_doodle_strokes(
         for rx in (-0.30, 0.0, 0.30):
             strokes.append({"pts": add_hand_wobble([(cx + rx * r, cy + r * 0.08), (cx + rx * r * 0.86, cy + r * 0.64)], 0.4, seed + 5), "color": color, "width": width * 0.75})
         # Raging crimson & orange flames erupting out of the top
-        outer_flame = catmull_rom_chain(
-            [
-                (cx - r * 0.52, cy - r * 0.06),
-                (cx - r * 0.60, cy - r * 0.48),
-                (cx - r * 0.30, cy - r * 0.36),
-                (cx - r * 0.12, cy - r * 0.96),
-                (cx + r * 0.14, cy - r * 0.46),
-                (cx + r * 0.38, cy - r * 0.82),
-                (cx + r * 0.58, cy - r * 0.38),
-                (cx + r * 0.52, cy - r * 0.06),
-            ],
-            4,
-        )
-        strokes.append({"pts": add_hand_wobble(outer_flame, 0.7, seed + 11), "color": accent, "width": width * 1.05})
-        inner_flame = catmull_rom_chain(
-            [
-                (cx - r * 0.26, cy - r * 0.08),
-                (cx - r * 0.18, cy - r * 0.46),
-                (cx + r * 0.02, cy - r * 0.26),
-                (cx + r * 0.18, cy - r * 0.54),
-                (cx + r * 0.28, cy - r * 0.08),
-            ],
-            4,
-        )
-        strokes.append({"pts": add_hand_wobble(inner_flame, 0.5, seed + 15), "color": ORANGE, "width": width * 0.9})
+        outer_flame_ctrl = [
+            (cx - r * 0.52, cy - r * 0.06),
+            (cx - r * 0.60, cy - r * 0.48),
+            (cx - r * 0.30, cy - r * 0.36),
+            (cx - r * 0.12, cy - r * 0.96),
+            (cx + r * 0.14, cy - r * 0.46),
+            (cx + r * 0.38, cy - r * 0.82),
+            (cx + r * 0.58, cy - r * 0.38),
+            (cx + r * 0.52, cy - r * 0.06),
+        ]
+        outer_flame = catmull_rom_chain(add_hand_wobble(outer_flame_ctrl, 0.7, seed + 11), 4)
+        strokes.append({"pts": outer_flame, "color": accent, "width": width * 1.05})
+        inner_flame_ctrl = [
+            (cx - r * 0.26, cy - r * 0.08),
+            (cx - r * 0.18, cy - r * 0.46),
+            (cx + r * 0.02, cy - r * 0.26),
+            (cx + r * 0.18, cy - r * 0.54),
+            (cx + r * 0.28, cy - r * 0.08),
+        ]
+        inner_flame = catmull_rom_chain(add_hand_wobble(inner_flame_ctrl, 0.5, seed + 15), 4)
+        strokes.append({"pts": inner_flame, "color": ORANGE, "width": width * 0.9})
 
     elif k == "clown":
         # Round face + big crimson nose + wide grin + ruffled collar + side puffs
@@ -380,19 +376,17 @@ def build_doodle_strokes(
             puff = _arc_pts(cx + side * r * 0.62, cy - r * 0.14, r * 0.22, r * 0.28, -80 if side > 0 else 100, 80 if side > 0 else 260, 14)
             strokes.append({"pts": add_hand_wobble(puff, 0.9, seed + int(side * 11)), "color": ROYAL, "width": width})
         # Ruffled collar waves
-        collar = catmull_rom_chain(
-            [
-                (cx - r * 0.64, cy + r * 0.56),
-                (cx - r * 0.40, cy + r * 0.76),
-                (cx - r * 0.16, cy + r * 0.56),
-                (cx + r * 0.0, cy + r * 0.80),
-                (cx + r * 0.16, cy + r * 0.56),
-                (cx + r * 0.40, cy + r * 0.76),
-                (cx + r * 0.64, cy + r * 0.56),
-            ],
-            4,
-        )
-        strokes.append({"pts": add_hand_wobble(collar, 0.5, seed + 19), "color": color, "width": width * 0.9})
+        collar_ctrl = [
+            (cx - r * 0.64, cy + r * 0.56),
+            (cx - r * 0.40, cy + r * 0.76),
+            (cx - r * 0.16, cy + r * 0.56),
+            (cx + r * 0.0, cy + r * 0.80),
+            (cx + r * 0.16, cy + r * 0.56),
+            (cx + r * 0.40, cy + r * 0.76),
+            (cx + r * 0.64, cy + r * 0.56),
+        ]
+        collar = catmull_rom_chain(add_hand_wobble(collar_ctrl, 0.5, seed + 19), 4)
+        strokes.append({"pts": collar, "color": color, "width": width * 0.9})
 
     elif k == "bs_meter":
         # Semicircular dial gauge with redline zone + slammed needle
