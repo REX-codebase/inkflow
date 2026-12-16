@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
@@ -12,7 +13,7 @@ import numpy as np
 
 from ._ffmpeg import build_ffmpeg_command
 from .geometry import stroke_length
-from .native_backend import NativeWhiteboardScene, native_available
+from .native_backend import DEFAULT_DRY_WINDOW_T, NativeWhiteboardScene, native_available
 from .surface import (
     TracedWatercolorArt,
     draw_brush_strokes_progressive,
@@ -125,9 +126,14 @@ class IncrementalWhiteboardScene:
         H: Optional[int] = None,
         viewport_h: Optional[int] = None,
         backend: str = "auto",
+        dry_window_t: float = DEFAULT_DRY_WINDOW_T,
     ) -> None:
         if backend not in ("auto", "native", "cairo"):
             raise ValueError(f"backend must be 'auto', 'native', or 'cairo', got {backend!r}")
+
+        dry_window_f = float(dry_window_t)
+        if not math.isfinite(dry_window_f) or dry_window_f < 0.0:
+            raise ValueError(f"dry_window_t must be a finite number >= 0.0, got {dry_window_t!r}")
 
         use_native = (backend == "native") or (backend == "auto" and native_available())
         self._native: Optional[NativeWhiteboardScene] = None
@@ -139,11 +145,13 @@ class IncrementalWhiteboardScene:
                 W=W,
                 H=H,
                 viewport_h=viewport_h,
+                dry_window_t=dry_window_f,
             )
             self.backend = "native"
             self.W = self._native.W
             self.H = self._native.H
             self.viewport_h = self._native.viewport_h
+            self.dry_window_t = self._native.dry_window_t
             self.items = self._native.items
             self.baked_buf = self._native.baked_buf
             self.frame_buf = self._native.frame_buf
@@ -163,8 +171,36 @@ class IncrementalWhiteboardScene:
         if viewport_h is not None and (viewport_h <= 0 or viewport_h > self.H):
             raise ValueError(f"viewport_h must be in (0, {self.H}], got {viewport_h}")
         self.viewport_h = viewport_h
+        self.dry_window_t = dry_window_f
 
         self.items = list(scheduled_items)
+        self._stroke_meta: List[Optional[Tuple[np.ndarray, float, np.ndarray]]] = []
+        for kind, payload, t0, t1 in self.items:
+            if kind == "strokes":
+                lengths = [
+                    max(1.0, stroke_length(s["pts"] if isinstance(s, dict) else s))
+                    for s in payload
+                ]
+                n_s = len(lengths)
+                cum = np.empty(n_s + 1, dtype=np.float64)
+                cum[0] = 0.0
+                acc_l = 0.0
+                for si, sl in enumerate(lengths):
+                    acc_l += sl
+                    cum[si + 1] = acc_l
+                if n_s > 0:
+                    if math.isfinite(acc_l) and acc_l > 0.0 and np.all(np.isfinite(cum[1:])):
+                        fracs = np.clip(cum[1:] / acc_l, 0.0, 1.0)
+                    else:
+                        fracs = np.linspace(1.0 / n_s, 1.0, n_s, dtype=np.float64)
+                    dep_t = float(t0) + (float(t1) - float(t0)) * fracs
+                    dep_t[-1] = float(t1)
+                else:
+                    dep_t = np.empty(0, dtype=np.float64)
+                self._stroke_meta.append((cum, acc_l, dep_t))
+            else:
+                self._stroke_meta.append(None)
+
         self._paper_origin = np.ascontiguousarray(paper_buf[: self.H, : self.W, :])
         self._paper_surf = cairo.ImageSurface.create_for_data(
             self._paper_origin, cairo.FORMAT_ARGB32, self.W, self.H, self.W * 4
@@ -192,7 +228,15 @@ class IncrementalWhiteboardScene:
         if self._native is not None:
             self._native.baked_up_to = value
         else:
-            self._baked_up_to = value
+            self._baked_up_to = int(value)
+            self._active_sub_baked = 0
+            self._wet_up_to = self._baked_up_to
+
+    @property
+    def wet_up_to(self) -> int:
+        if self._native is not None:
+            return self._native.wet_up_to
+        return self._wet_up_to
 
     def reset(self) -> None:
         """Restore the baked canvas to blank paper so the scene can be replayed or sought backwards."""
@@ -202,6 +246,8 @@ class IncrementalWhiteboardScene:
         np.copyto(self.baked_buf, self._paper_origin)
         self.baked_surf.mark_dirty()
         self._baked_up_to = 0
+        self._active_sub_baked = 0
+        self._wet_up_to = 0
         self._last_t = -1.0
         for kind, payload, _, _ in self.items:
             if kind == "art" and isinstance(payload, TracedWatercolorArt):
@@ -253,7 +299,7 @@ class IncrementalWhiteboardScene:
         return (None, None)
 
     def render_frame(self, norm_t: float, offset_y: float = 0.0) -> Tuple[np.ndarray, bool]:
-        """Render frame at normalized scene time ``norm_t`` in [0, 1].
+        """Render frame at normalized scene time ``norm_t`` (>= 0.0).
 
         When ``viewport_h`` is set on the scene, returns the ``(viewport_h, W, 4)``
         cropped camera window starting at vertical scroll ``offset_y``.
@@ -261,31 +307,115 @@ class IncrementalWhiteboardScene:
         if self._native is not None:
             return self._native.render_frame(norm_t, offset_y=offset_y)
 
-        norm_t = max(0.0, min(1.0, float(norm_t)))
+        norm_t = max(0.0, float(norm_t))
         if norm_t < self._last_t:
             self.reset()
         self._last_t = norm_t
 
-        while self._baked_up_to < len(self.items) and norm_t >= self.items[self._baked_up_to][3]:
-            kind, payload, t0, t1 = self.items[self._baked_up_to]
-            self._draw_item(self.baked_ctx, kind, payload, 1.0)
-            self._baked_up_to += 1
+        dry_window = self.dry_window_t
+        dry_cutoff = norm_t - dry_window
 
+        # 1. Permanently bake newly fully-dry items onto baked_surf in strict painter's order
+        while self._baked_up_to < len(self.items):
+            kind, payload, _, t1 = self.items[self._baked_up_to]
+            item_dry = (t1 <= dry_cutoff) if kind == "strokes" else (t1 <= norm_t)
+            if not item_dry:
+                break
+            if kind == "strokes":
+                if self._active_sub_baked < len(payload):
+                    draw_brush_strokes_progressive(
+                        self.baked_ctx,
+                        payload,
+                        1.0,
+                        age=1.0,
+                        start_stroke=self._active_sub_baked,
+                    )
+            else:
+                self._draw_item(self.baked_ctx, kind, payload, 1.0)
+            self._baked_up_to += 1
+            self._active_sub_baked = 0
+
+        # 2. Sub-stroke dry bake for earliest unbaked "strokes" item before copying to frame_buf
+        if self._baked_up_to < len(self.items):
+            kind, payload, t0, t1 = self.items[self._baked_up_to]
+            if kind == "strokes" and norm_t > t0:
+                meta = self._stroke_meta[self._baked_up_to]
+                assert meta is not None
+                cum, total_len, dep_t = meta
+                n_s = len(dep_t)
+                if n_s > 0:
+                    if norm_t >= t1:
+                        done_count = n_s
+                    else:
+                        active_p = min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
+                        target_len = active_p * total_len
+                        done_count = int(np.searchsorted(cum, target_len, side="right")) - 1
+                        done_count = max(0, min(n_s, done_count))
+                    if dry_window <= 0.0:
+                        dry_count = done_count
+                    else:
+                        dry_count = min(done_count, int(np.searchsorted(dep_t, dry_cutoff, side="right")))
+                    if dry_count > self._active_sub_baked:
+                        draw_brush_strokes_progressive(
+                            self.baked_ctx,
+                            payload,
+                            1.0,
+                            age=1.0,
+                            start_stroke=self._active_sub_baked,
+                            end_stroke=dry_count,
+                        )
+                        self._active_sub_baked = dry_count
+
+        self.baked_surf.flush()
         np.copyto(self.frame_buf, self.baked_buf)
         self.frame_surf.mark_dirty()
 
+        # 3. Render wet-window items and active partial item onto frame_ctx in painter's order
         is_drawing = False
-        if self._baked_up_to < len(self.items):
-            kind, payload, t0, t1 = self.items[self._baked_up_to]
-            if norm_t > t0:
-                p = min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
+        self._wet_up_to = self._baked_up_to
+        idx = self._baked_up_to
+        while idx < len(self.items):
+            kind, payload, t0, t1 = self.items[idx]
+            if norm_t <= t0:
+                break
+            self._wet_up_to = idx
+            is_active_item = norm_t < t1
+            p = 1.0 if not is_active_item else min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
+
+            if kind == "strokes":
+                start_s = self._active_sub_baked if idx == self._baked_up_to else 0
+                if dry_window > 0.0:
+                    meta = self._stroke_meta[idx]
+                    assert meta is not None
+                    _, _, dep_t = meta
+                    ages = np.clip((norm_t - dep_t) / dry_window, 0.0, 1.0)
+                    tip = draw_brush_strokes_progressive(
+                        self.frame_ctx,
+                        payload,
+                        p,
+                        age=0.0,
+                        stroke_ages=ages,
+                        start_stroke=start_s,
+                    )
+                else:
+                    tip = draw_brush_strokes_progressive(
+                        self.frame_ctx,
+                        payload,
+                        p,
+                        age=1.0,
+                        start_stroke=start_s,
+                    )
+                tool = "pen"
+            else:
                 tool, tip = self._draw_item(self.frame_ctx, kind, payload, p)
-                if tip is not None:
-                    is_drawing = True
-                    if tool == "pen":
-                        draw_fountain_pen_nib(self.frame_ctx, tip[0], tip[1], color=tip[2])
-                    elif tool == "hl":
-                        draw_chisel_highlighter_nib(self.frame_ctx, tip[0], tip[1], color=tip[2])
+
+            if is_active_item and tip is not None:
+                is_drawing = True
+                if tool == "pen":
+                    draw_fountain_pen_nib(self.frame_ctx, tip[0], tip[1], color=tip[2])
+                elif tool == "hl":
+                    draw_chisel_highlighter_nib(self.frame_ctx, tip[0], tip[1], color=tip[2])
+            idx += 1
 
         self.frame_surf.flush()
         if self.viewport_h is not None:
@@ -410,13 +540,19 @@ class IncrementalWhiteboardScene:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         assert proc.stdin is not None
         last_bytes = b""
+        dt = 1.0 / (n_draw - 1)
+        end_oy = offset_y_fn(1.0) if offset_y_fn is not None else 0.0
         for i in range(n_draw):
-            t = i / (n_draw - 1)
+            t = i * dt
             oy = offset_y_fn(t) if offset_y_fn is not None else 0.0
             bgra, _ = self.render_frame(t, offset_y=oy)
             last_bytes = np.ascontiguousarray(bgra).tobytes()
             proc.stdin.write(last_bytes)
-        for _ in range(n_hold):
+        for j in range(n_hold):
+            if self.dry_window_t > 0.0 and self._baked_up_to < len(self.items):
+                t_hold = 1.0 + (j + 1) * dt
+                bgra, _ = self.render_frame(t_hold, offset_y=end_oy)
+                last_bytes = np.ascontiguousarray(bgra).tobytes()
             proc.stdin.write(last_bytes)
         proc.stdin.close()
         stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""

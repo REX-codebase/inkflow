@@ -166,3 +166,51 @@ def test_inkflow_free_scratch_remains_abi_compatible_noop() -> None:
     lib = _load_native_lib()
     assert lib is not None
     lib.inkflow_free_scratch()
+
+
+@pytest.mark.skipif(not native_available(), reason="Native C11 backend not available")
+def test_concurrent_render_frame_wet_drying_window_deterministic() -> None:
+    """Concurrent wet-window age-modulated stroke rendering must be thread-safe and bit-exact."""
+    W, H = 640, 360
+    paper = create_notebook_paper_native(W, H, ruled=False, seed=29)
+    colors = [INK, ROYAL, CRIMSON, TEAL]
+    sample_ts = (0.18, 0.42, 0.76, 0.98, 1.15)
+
+    def make_scene(idx: int) -> NativeWhiteboardScene:
+        strokes = hand_box_strokes(40.0 + idx * 12.0, 40.0, 220.0 + idx * 40.0, 180.0, color=colors[idx], width=3.2)
+        items = schedule_sequential([("strokes", strokes, 1.0)])
+        return NativeWhiteboardScene(paper, items, W=W, H=H, dry_window_t=0.15)
+
+    refs = {
+        (idx, t): make_scene(idx).render_frame(t)[0].copy()
+        for idx in range(len(colors))
+        for t in sample_ts
+    }
+
+    num_threads = 4
+    rounds = 4
+    barrier = threading.Barrier(num_threads)
+    errors: List[BaseException] = []
+
+    def worker(tid: int) -> None:
+        try:
+            scenes = [make_scene(idx) for idx in range(len(colors))]
+            for _ in range(rounds):
+                barrier.wait()
+                for idx in range(len(colors)):
+                    sc = scenes[(idx + tid) % len(colors)]
+                    sc.reset()
+                    for t in sample_ts:
+                        frame, _ = sc.render_frame(t)
+                        if not np.array_equal(frame, refs[((idx + tid) % len(colors), t)]):
+                            raise AssertionError(f"Thread {tid}: wet-window frame mismatch at t={t}")
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors, f"Concurrent wet-window rendering failed: {errors!r}"

@@ -31,6 +31,7 @@ from .palette import INK
 Color = Tuple[float, float, float]
 Point = Tuple[float, float]
 ScheduledItem = Tuple[str, Any, float, float]
+DEFAULT_DRY_WINDOW_T: float = 0.10
 
 _NATIVE_DIR = Path(__file__).resolve().parent / "_native"
 _C_SOURCE = _NATIVE_DIR / "inkflow_core.c"
@@ -194,6 +195,8 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_float,
+        ctypes.c_float,
+        _F32_P,
         ctypes.c_float,
         _U64_P,
         ctypes.c_int32,
@@ -590,6 +593,7 @@ class NativeWhiteboardScene:
         W: Optional[int] = None,
         H: Optional[int] = None,
         viewport_h: Optional[int] = None,
+        dry_window_t: float = DEFAULT_DRY_WINDOW_T,
     ) -> None:
         lib = _load_native_lib()
         if lib is None:
@@ -600,6 +604,11 @@ class NativeWhiteboardScene:
             raise ValueError("paper_buf must be a 3D NumPy array with shape (H, W, 4) in BGRA format")
         if paper_buf.dtype != np.uint8:
             raise ValueError(f"paper_buf must have dtype uint8, got {paper_buf.dtype}")
+
+        dry_window_f = float(dry_window_t)
+        if not math.isfinite(dry_window_f) or dry_window_f < 0.0:
+            raise ValueError(f"dry_window_t must be a finite number >= 0.0, got {dry_window_t!r}")
+        self.dry_window_t = dry_window_f
 
         h_buf, w_buf = paper_buf.shape[:2]
         self.W = W if W is not None else w_buf
@@ -612,13 +621,36 @@ class NativeWhiteboardScene:
 
         self.items = list(scheduled_items)
         self._packed: List[Any] = []
-        for kind, payload, _, _ in self.items:
+        self._stroke_dep_t: List[Optional[np.ndarray]] = []
+        self._stroke_age_bufs: List[Optional[np.ndarray]] = []
+        for kind, payload, t0, t1 in self.items:
             if kind == "strokes":
-                self._packed.append(PackedStrokeBatch(payload))
+                packed = PackedStrokeBatch(payload)
+                self._packed.append(packed)
+                if packed.num_strokes > 0:
+                    if math.isfinite(packed.total_len) and packed.total_len > 0.0:
+                        raw_cum = packed.stroke_cum_len[1:].astype(np.float64)
+                        if np.all(np.isfinite(raw_cum)):
+                            fracs = np.clip(raw_cum / float(packed.total_len), 0.0, 1.0)
+                        else:
+                            fracs = np.linspace(1.0 / packed.num_strokes, 1.0, packed.num_strokes, dtype=np.float64)
+                    else:
+                        fracs = np.linspace(1.0 / packed.num_strokes, 1.0, packed.num_strokes, dtype=np.float64)
+                    dep_t = float(t0) + (float(t1) - float(t0)) * fracs
+                    dep_t[-1] = float(t1)
+                    self._stroke_dep_t.append(dep_t)
+                    self._stroke_age_bufs.append(np.empty(packed.num_strokes, dtype=np.float32))
+                else:
+                    self._stroke_dep_t.append(np.empty(0, dtype=np.float64))
+                    self._stroke_age_bufs.append(None)
             elif kind == "poly":
                 self._packed.append(PackedPolyBatch(payload))
+                self._stroke_dep_t.append(None)
+                self._stroke_age_bufs.append(None)
             else:
                 self._packed.append(payload)
+                self._stroke_dep_t.append(None)
+                self._stroke_age_bufs.append(None)
 
         self._paper_origin = np.ascontiguousarray(paper_buf[: self.H, : self.W, :])
         self.baked_buf = np.empty_like(self._paper_origin)
@@ -649,6 +681,11 @@ class NativeWhiteboardScene:
     def baked_up_to(self, value: int) -> None:
         self._baked_up_to = int(value)
         self._active_sub_baked = 0
+        self._wet_up_to = self._baked_up_to
+
+    @property
+    def wet_up_to(self) -> int:
+        return self._wet_up_to
 
     def reset(self) -> None:
         """Restore baked and active buffers to blank paper for replay or backwards seek."""
@@ -657,6 +694,7 @@ class NativeWhiteboardScene:
         self._dirty_bits.fill(0)
         self._baked_up_to = 0
         self._active_sub_baked = 0
+        self._wet_up_to = 0
         self._last_t = -1.0
         for kind, payload, _, _ in self.items:
             if kind == "art" and hasattr(payload, "reset"):
@@ -825,9 +863,12 @@ class NativeWhiteboardScene:
         end_stroke: int,
         is_partial: int,
         partial_limit: float,
+        age: float = 1.0,
+        stroke_ages: Optional[np.ndarray] = None,
     ) -> Tuple[Optional[str], Optional[Tuple[float, float, Color]]]:
         if packed.num_strokes == 0:
             return (None, None)
+        ages_ptr = stroke_ages.ctypes.data_as(_F32_P) if stroke_ages is not None else None
         self._lib.inkflow_draw_strokes_range(
             dst_ptr,
             self.W,
@@ -845,6 +886,8 @@ class NativeWhiteboardScene:
             int(is_partial),
             float(partial_limit),
             0.0,
+            ages_ptr,
+            float(age),
             self._dirty_ptr,
             self._num_dirty_words,
             ctypes.byref(self._out_tx),
@@ -893,64 +936,72 @@ class NativeWhiteboardScene:
             self._draw_packed_item(self._baked_ptr, idx, 1.0)
 
     def render_frame(self, norm_t: float, offset_y: float = 0.0) -> Tuple[np.ndarray, bool]:
-        """Render frame at normalized scene time ``norm_t`` in [0, 1] using dirty-tile restore."""
-        norm_t = max(0.0, min(1.0, float(norm_t)))
+        """Render frame at normalized scene time ``norm_t`` (>= 0.0) using dirty-tile restore."""
+        norm_t = max(0.0, float(norm_t))
         if norm_t < self._last_t:
             self.reset()
         self._last_t = norm_t
 
-        # 1. Bake any newly completed items onto baked_buf (only remaining unbaked primitives)
-        while self._baked_up_to < len(self.items) and norm_t >= self.items[self._baked_up_to][3]:
+        dry_window = self.dry_window_t
+        dry_cutoff = norm_t - dry_window
+
+        # 1. Permanently bake newly fully-dry items onto baked_buf in strict painter's order
+        while self._baked_up_to < len(self.items):
+            kind, _, _, t1 = self.items[self._baked_up_to]
+            item_dry = (t1 <= dry_cutoff) if kind == "strokes" else (t1 <= norm_t)
+            if not item_dry:
+                break
             self._bake_remaining_item(self._baked_up_to)
             self.baked_up_to += 1
 
-        # 2. Sub-primitive bake for active "strokes" / "poly" item before tile restore
-        active_kind: Optional[str] = None
-        active_p: float = 0.0
-        active_done: int = 0
-        active_partial_limit: float = 0.0
-        active_has_partial: bool = False
-        active_poly_lp: float = 0.0
-
+        # 2. Sub-primitive dry bake for the earliest unbaked item before tile restore
         if self._baked_up_to < len(self.items):
             kind, _, t0, t1 = self.items[self._baked_up_to]
             if norm_t > t0:
-                active_kind = kind
-                active_p = min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
                 if kind == "strokes":
                     packed = self._packed[self._baked_up_to]
-                    if packed.num_strokes > 0 and active_p > 0.0:
-                        target_len = np.float32(np.float32(active_p) * np.float32(packed.total_len))
-                        done_count = int(np.searchsorted(packed.stroke_cum_len, target_len, side="right")) - 1
-                        if done_count < 0:
-                            done_count = 0
-                        elif done_count > packed.num_strokes:
+                    if packed.num_strokes > 0:
+                        if norm_t >= t1:
                             done_count = packed.num_strokes
-                        if done_count > self._active_sub_baked:
+                        else:
+                            active_p = min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
+                            target_len = np.float32(np.float32(active_p) * np.float32(packed.total_len))
+                            done_count = int(np.searchsorted(packed.stroke_cum_len, target_len, side="right")) - 1
+                            if done_count < 0:
+                                done_count = 0
+                            elif done_count > packed.num_strokes:
+                                done_count = packed.num_strokes
+
+                        if dry_window <= 0.0:
+                            dry_count = done_count
+                        else:
+                            dep_t = self._stroke_dep_t[self._baked_up_to]
+                            assert dep_t is not None
+                            dry_count = int(np.searchsorted(dep_t, dry_cutoff, side="right"))
+                            if dry_count > done_count:
+                                dry_count = done_count
+
+                        if dry_count > self._active_sub_baked:
                             self._draw_strokes_range(
                                 self._baked_ptr,
                                 packed,
                                 self._active_sub_baked,
-                                done_count,
+                                dry_count,
                                 0,
                                 0.0,
+                                age=1.0,
                             )
-                            self._active_sub_baked = done_count
-                        active_done = done_count
-                        if done_count < packed.num_strokes and target_len > packed.stroke_cum_len[done_count]:
-                            active_has_partial = True
-                            active_partial_limit = float(np.float32(target_len - packed.stroke_cum_len[done_count]))
+                            self._active_sub_baked = dry_count
                 elif kind == "poly":
                     packed = self._packed[self._baked_up_to]
                     n_poly = len(packed.polys)
-                    if n_poly > 0 and active_p > 0.0:
+                    if n_poly > 0:
+                        active_p = 1.0 if norm_t >= t1 else min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
                         if n_poly == 1:
                             done_count = 1 if active_p >= 1.0 else 0
-                            lp = active_p if done_count == 0 else 0.0
                         else:
                             scaled = active_p * n_poly
                             done_count = min(n_poly, int(math.floor(scaled)))
-                            lp = max(0.0, min(1.0, scaled - done_count)) if done_count < n_poly else 0.0
                         if done_count > self._active_sub_baked:
                             for k in range(self._active_sub_baked, done_count):
                                 xs, ys, nv, mode_int, rgba = packed.polys[k]
@@ -969,10 +1020,6 @@ class NativeWhiteboardScene:
                                     self._num_dirty_words,
                                 )
                             self._active_sub_baked = done_count
-                        active_done = done_count
-                        if done_count < n_poly and lp > 0.001:
-                            active_has_partial = True
-                            active_poly_lp = lp
 
         # 3. Restore ONLY dirty 64x64 tiles from baked_buf -> frame_buf (clears dirty_bits)
         self._lib.inkflow_tile_restore(
@@ -984,44 +1031,121 @@ class NativeWhiteboardScene:
             self._num_dirty_words,
         )
 
-        # 4. Draw ONLY the single active partial primitive + pre-baked nib sprite onto frame_buf
+        # 4. Draw wet-window items and active partial primitive + nib sprite onto frame_buf in painter's order
         is_drawing = False
-        if active_kind is not None:
+        self._wet_up_to = self._baked_up_to
+        idx = self._baked_up_to
+        while idx < len(self.items):
+            kind, _, t0, t1 = self.items[idx]
+            if norm_t <= t0:
+                break
+            self._wet_up_to = idx
+            is_active_item = norm_t < t1
             tool: Optional[str] = None
             tip: Optional[Tuple[float, float, Color]] = None
-            if active_kind == "strokes":
-                if active_has_partial:
-                    packed = self._packed[self._baked_up_to]
-                    tool, tip = self._draw_strokes_range(
-                        self._frame_ptr,
-                        packed,
-                        active_done,
-                        active_done,
-                        1,
-                        active_partial_limit,
-                    )
-            elif active_kind == "poly":
-                if active_has_partial:
-                    packed = self._packed[self._baked_up_to]
-                    xs, ys, nv, mode_int, rgba = packed.polys[active_done]
-                    self._lib.inkflow_fill_polygon_mask(
-                        self._frame_ptr,
-                        self._paper_origin_ptr,
-                        self.W,
-                        self.H,
-                        xs.ctypes.data_as(_F32_P),
-                        ys.ctypes.data_as(_F32_P),
-                        nv,
-                        mode_int,
-                        rgba,
-                        float(active_poly_lp),
-                        self._dirty_ptr,
-                        self._num_dirty_words,
-                    )
-            else:
-                tool, tip = self._draw_packed_item(self._frame_ptr, self._baked_up_to, active_p)
 
-            if tip is not None and tool in ("pen", "hl"):
+            if kind == "strokes":
+                packed = self._packed[idx]
+                if packed.num_strokes > 0:
+                    start_s = self._active_sub_baked if idx == self._baked_up_to else 0
+                    if not is_active_item:
+                        done_count = packed.num_strokes
+                        has_partial = False
+                        partial_limit = 0.0
+                    else:
+                        active_p = min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
+                        target_len = np.float32(np.float32(active_p) * np.float32(packed.total_len))
+                        done_count = int(np.searchsorted(packed.stroke_cum_len, target_len, side="right")) - 1
+                        if done_count < 0:
+                            done_count = 0
+                        elif done_count > packed.num_strokes:
+                            done_count = packed.num_strokes
+                        has_partial = done_count < packed.num_strokes and target_len > packed.stroke_cum_len[done_count]
+                        partial_limit = (
+                            float(np.float32(target_len - packed.stroke_cum_len[done_count])) if has_partial else 0.0
+                        )
+
+                    if start_s < done_count or has_partial:
+                        if dry_window > 0.0:
+                            dep_t = self._stroke_dep_t[idx]
+                            age_buf = self._stroke_age_bufs[idx]
+                            assert dep_t is not None and age_buf is not None
+                            if start_s < done_count:
+                                ages = (norm_t - dep_t[start_s:done_count]) / dry_window
+                                np.clip(ages, 0.0, 1.0, out=ages)
+                                age_buf[start_s:done_count] = ages.astype(np.float32)
+                            if has_partial:
+                                age_buf[done_count] = np.float32(0.0)
+                            tool, tip = self._draw_strokes_range(
+                                self._frame_ptr,
+                                packed,
+                                start_s,
+                                done_count,
+                                1 if has_partial else 0,
+                                partial_limit,
+                                age=0.0,
+                                stroke_ages=age_buf,
+                            )
+                        else:
+                            tool, tip = self._draw_strokes_range(
+                                self._frame_ptr,
+                                packed,
+                                start_s,
+                                done_count,
+                                1 if has_partial else 0,
+                                partial_limit,
+                                age=1.0,
+                            )
+            elif kind == "poly":
+                packed = self._packed[idx]
+                n_poly = len(packed.polys)
+                if n_poly > 0:
+                    start_k = self._active_sub_baked if idx == self._baked_up_to else 0
+                    active_p = 1.0 if not is_active_item else min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
+                    if n_poly == 1:
+                        done_count = 1 if active_p >= 1.0 else 0
+                        lp = active_p if done_count == 0 else 0.0
+                    else:
+                        scaled = active_p * n_poly
+                        done_count = min(n_poly, int(math.floor(scaled)))
+                        lp = max(0.0, min(1.0, scaled - done_count)) if done_count < n_poly else 0.0
+                    for k in range(start_k, done_count):
+                        xs, ys, nv, mode_int, rgba = packed.polys[k]
+                        self._lib.inkflow_fill_polygon_mask(
+                            self._frame_ptr,
+                            self._paper_origin_ptr,
+                            self.W,
+                            self.H,
+                            xs.ctypes.data_as(_F32_P),
+                            ys.ctypes.data_as(_F32_P),
+                            nv,
+                            mode_int,
+                            rgba,
+                            1.0,
+                            self._dirty_ptr,
+                            self._num_dirty_words,
+                        )
+                    if done_count < n_poly and lp > 0.001:
+                        xs, ys, nv, mode_int, rgba = packed.polys[done_count]
+                        self._lib.inkflow_fill_polygon_mask(
+                            self._frame_ptr,
+                            self._paper_origin_ptr,
+                            self.W,
+                            self.H,
+                            xs.ctypes.data_as(_F32_P),
+                            ys.ctypes.data_as(_F32_P),
+                            nv,
+                            mode_int,
+                            rgba,
+                            float(lp),
+                            self._dirty_ptr,
+                            self._num_dirty_words,
+                        )
+            else:
+                active_p = 1.0 if not is_active_item else min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
+                tool, tip = self._draw_packed_item(self._frame_ptr, idx, active_p)
+
+            if is_active_item and tip is not None and tool in ("pen", "hl"):
                 is_drawing = True
                 tx, ty = tip[0], tip[1]
                 if math.isfinite(tx) and math.isfinite(ty):
@@ -1043,6 +1167,7 @@ class NativeWhiteboardScene:
                             self._dirty_ptr,
                             self._num_dirty_words,
                         )
+            idx += 1
 
         if self.viewport_h is not None:
             y0 = int(round(max(0.0, min(float(self.H - self.viewport_h), offset_y))))
@@ -1146,13 +1271,19 @@ class NativeWhiteboardScene:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         assert proc.stdin is not None
         last_bytes = b""
+        dt = 1.0 / (n_draw - 1)
+        end_oy = offset_y_fn(1.0) if offset_y_fn is not None else 0.0
         for i in range(n_draw):
-            t = i / (n_draw - 1)
+            t = i * dt
             oy = offset_y_fn(t) if offset_y_fn is not None else 0.0
             bgra, _ = self.render_frame(t, offset_y=oy)
             last_bytes = np.ascontiguousarray(bgra).tobytes()
             proc.stdin.write(last_bytes)
-        for _ in range(n_hold):
+        for j in range(n_hold):
+            if self.dry_window_t > 0.0 and self._baked_up_to < len(self.items):
+                t_hold = 1.0 + (j + 1) * dt
+                bgra, _ = self.render_frame(t_hold, offset_y=end_oy)
+                last_bytes = np.ascontiguousarray(bgra).tobytes()
             proc.stdin.write(last_bytes)
         proc.stdin.close()
         stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""

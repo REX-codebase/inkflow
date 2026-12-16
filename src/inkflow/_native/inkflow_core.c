@@ -471,6 +471,7 @@ static int32_t raster_single_stroke(
     int32_t is_partial,
     float partial_limit,
     float offset_y,
+    float age,
     uint64_t *dirty_bits,
     int32_t num_words,
     float *out_tip_x,
@@ -482,6 +483,10 @@ static int32_t raster_single_stroke(
 
     float slen = (stroke_len[s] > 1.0f) ? stroke_len[s] : 1.0f;
     float draw_limit = is_partial ? partial_limit : slen;
+
+    int32_t is_wet = (age < 1.0f) ? 1 : 0;
+    float wet_w = is_wet ? (1.0f - clampf(age, 0.0f, 1.0f)) : 0.0f;
+    float r_scale = is_wet ? (1.0f - 0.07f * wet_w) : 1.0f;
 
     float tip_x = pts_x[i0];
     float tip_y = pts_y[i0] - offset_y;
@@ -498,10 +503,10 @@ static int32_t raster_single_stroke(
 
         float x0 = pts_x[i];
         float y0 = pts_y[i] - offset_y;
-        float r0 = pts_r[i];
+        float r0 = is_wet ? (pts_r[i] * r_scale) : pts_r[i];
         float x1 = pts_x[i + 1u];
         float y1 = pts_y[i + 1u] - offset_y;
-        float r1 = pts_r[i + 1u];
+        float r1 = is_wet ? (pts_r[i + 1u] * r_scale) : pts_r[i + 1u];
 
         int32_t done = (nxt > draw_limit) ? 1 : 0;
         if (done) {
@@ -527,6 +532,15 @@ static int32_t raster_single_stroke(
         uint8_t sb = (uint8_t)((rgba >> 16) & 0xFFu);
         uint32_t sa = (rgba >> 24) & 0xFFu;
         if (sa == 0u) sa = 242u; /* 0.95 default */
+
+        if (is_wet) {
+            float sheen = 0.18f * wet_w * wet_w;
+            float alpha_mult = 1.0f - 0.22f * wet_w;
+            sr = clamp_u8((float)sr + sheen * (255.0f - (float)sr));
+            sg = clamp_u8((float)sg + sheen * (255.0f - (float)sg));
+            sb = clamp_u8((float)sb + sheen * (255.0f - (float)sb));
+            sa = (uint32_t)clamp_u8((float)sa * alpha_mult);
+        }
 
         size_t stride = (size_t)W * 4u;
         for (int32_t k = 0; k < active_count; ++k) {
@@ -599,6 +613,8 @@ INKFLOW_API void inkflow_draw_strokes_range(
     int32_t is_partial,
     float partial_limit,
     float offset_y,
+    const float *stroke_ages,
+    float default_age,
     uint64_t *dirty_bits,
     int32_t num_words,
     float *out_tip_x,
@@ -622,11 +638,12 @@ INKFLOW_API void inkflow_draw_strokes_range(
     if (!sparse_pool_ensure_slots(&g_tile_pool, num_tiles)) return;
 
     for (int32_t s = s0; s < s1; ++s) {
+        float age = stroke_ages ? stroke_ages[s] : default_age;
         raster_single_stroke(
             bgra, W, H, tiles_x,
             pts_x, pts_y, pts_r, prefix_len,
             stroke_off, stroke_rgba, stroke_len,
-            s, 0, 0.0f, offset_y,
+            s, 0, 0.0f, offset_y, age,
             dirty_bits, num_words,
             NULL, NULL
         );
@@ -635,11 +652,12 @@ INKFLOW_API void inkflow_draw_strokes_range(
     if (do_partial) {
         float tip_x = 0.0f;
         float tip_y = 0.0f;
+        float partial_age = stroke_ages ? stroke_ages[s1] : default_age;
         if (raster_single_stroke(
                 bgra, W, H, tiles_x,
                 pts_x, pts_y, pts_r, prefix_len,
                 stroke_off, stroke_rgba, stroke_len,
-                s1, 1, partial_limit, offset_y,
+                s1, 1, partial_limit, offset_y, partial_age,
                 dirty_bits, num_words,
                 &tip_x, &tip_y
             )) {
@@ -707,6 +725,7 @@ INKFLOW_API void inkflow_draw_strokes(
         0, done_count,
         is_partial, partial_limit,
         offset_y,
+        NULL, 1.0f,
         dirty_bits, num_words,
         out_tip_x, out_tip_y, out_tip_rgba, out_has_tip
     );
