@@ -12,6 +12,7 @@ import numpy as np
 
 from ._ffmpeg import build_ffmpeg_command
 from .geometry import stroke_length
+from .kinematics import KinematicTimeline, VALID_TIMING_MODES, compile_stroke_kinematics
 from .native_backend import NativeWhiteboardScene, native_available
 from .surface import (
     TracedWatercolorArt,
@@ -67,16 +68,19 @@ def schedule_by_speed(
     gap_sec: float = 0.06,
     t_start: float = 0.01,
     t_end: float = 0.96,
+    timing: str = "kinematic",
 ) -> Tuple[List[ScheduledItem], float]:
     """Schedule items by true physical pen speed (pixels/sec) so glyphs never rush.
 
     Accepts 2-tuples ``(kind, payload)`` or 3-tuples ``(kind, payload, _)`` and
     returns ``(scheduled_items, recommended_duration_s)``. Lower ``glyph_px_per_sec``
     (e.g. 220) gives slow, deliberate calligraphy; higher values (e.g. 700) give a
-    brisk speed-sketch.
+    brisk speed-sketch. Set ``timing="linear"`` for legacy constant-speed budgeting.
     """
     if glyph_px_per_sec <= 0.0 or hl_px_per_sec <= 0.0:
         raise ValueError("glyph_px_per_sec and hl_px_per_sec must be > 0")
+    if timing not in VALID_TIMING_MODES:
+        raise ValueError(f"timing must be one of {VALID_TIMING_MODES}, got {timing!r}")
     if not items:
         return ([], 0.0)
 
@@ -84,8 +88,8 @@ def schedule_by_speed(
     for entry in items:
         kind, payload = entry[0], entry[1]
         if kind == "strokes":
-            px = _strokes_total_px(payload)
-            dur = max(0.08, px / glyph_px_per_sec)
+            kt = compile_stroke_kinematics(payload, timing=timing)
+            dur = max(0.08, kt.total_time / glyph_px_per_sec)
         elif kind == "hl":
             w = float(payload[2]) if len(payload) >= 3 else 200.0
             dur = max(0.15, w / hl_px_per_sec)
@@ -125,9 +129,13 @@ class IncrementalWhiteboardScene:
         H: Optional[int] = None,
         viewport_h: Optional[int] = None,
         backend: str = "auto",
+        timing: str = "kinematic",
     ) -> None:
         if backend not in ("auto", "native", "cairo"):
             raise ValueError(f"backend must be 'auto', 'native', or 'cairo', got {backend!r}")
+        if timing not in VALID_TIMING_MODES:
+            raise ValueError(f"timing must be one of {VALID_TIMING_MODES}, got {timing!r}")
+        self.timing = timing
 
         use_native = (backend == "native") or (backend == "auto" and native_available())
         self._native: Optional[NativeWhiteboardScene] = None
@@ -139,6 +147,7 @@ class IncrementalWhiteboardScene:
                 W=W,
                 H=H,
                 viewport_h=viewport_h,
+                timing=timing,
             )
             self.backend = "native"
             self.W = self._native.W
@@ -165,6 +174,10 @@ class IncrementalWhiteboardScene:
         self.viewport_h = viewport_h
 
         self.items = list(scheduled_items)
+        self._kinematics: List[Optional[KinematicTimeline]] = [
+            compile_stroke_kinematics(payload, timing=timing) if kind == "strokes" else None
+            for kind, payload, _, _ in self.items
+        ]
         self._paper_origin = np.ascontiguousarray(paper_buf[: self.H, : self.W, :])
         self._paper_surf = cairo.ImageSurface.create_for_data(
             self._paper_origin, cairo.FORMAT_ARGB32, self.W, self.H, self.W * 4
@@ -207,9 +220,21 @@ class IncrementalWhiteboardScene:
             if kind == "art" and isinstance(payload, TracedWatercolorArt):
                 payload.reset()
 
-    def _draw_item(self, ctx: cairo.Context, kind: str, payload: Any, p: float) -> Tuple[Optional[str], Any]:
+    def _draw_item(
+        self,
+        ctx: cairo.Context,
+        kind: str,
+        payload: Any,
+        p: float,
+        kinematics: Optional[KinematicTimeline] = None,
+    ) -> Tuple[Optional[str], Any]:
         if kind == "strokes":
-            return ("pen", draw_brush_strokes_progressive(ctx, payload, p))
+            return (
+                "pen",
+                draw_brush_strokes_progressive(
+                    ctx, payload, p, timing=self.timing, kinematics=kinematics
+                ),
+            )
         if kind == "hl":
             x0, y_mid, w, h, col, seed = payload
             return ("hl", draw_organic_highlighter_progressive(ctx, x0, y_mid, w, h, p, color=col, seed=seed))
@@ -268,7 +293,13 @@ class IncrementalWhiteboardScene:
 
         while self._baked_up_to < len(self.items) and norm_t >= self.items[self._baked_up_to][3]:
             kind, payload, t0, t1 = self.items[self._baked_up_to]
-            self._draw_item(self.baked_ctx, kind, payload, 1.0)
+            self._draw_item(
+                self.baked_ctx,
+                kind,
+                payload,
+                1.0,
+                kinematics=self._kinematics[self._baked_up_to],
+            )
             self._baked_up_to += 1
 
         np.copyto(self.frame_buf, self.baked_buf)
@@ -279,9 +310,13 @@ class IncrementalWhiteboardScene:
             kind, payload, t0, t1 = self.items[self._baked_up_to]
             if norm_t > t0:
                 p = min(1.0, (norm_t - t0) / max(1e-5, t1 - t0))
-                tool, tip = self._draw_item(self.frame_ctx, kind, payload, p)
+                kt = self._kinematics[self._baked_up_to]
+                tool, tip = self._draw_item(self.frame_ctx, kind, payload, p, kinematics=kt)
                 if tip is not None:
-                    is_drawing = True
+                    if kind == "strokes" and kt is not None:
+                        is_drawing = kt.resolve(p).is_drawing
+                    else:
+                        is_drawing = True
                     if tool == "pen":
                         draw_fountain_pen_nib(self.frame_ctx, tip[0], tip[1], color=tip[2])
                     elif tool == "hl":

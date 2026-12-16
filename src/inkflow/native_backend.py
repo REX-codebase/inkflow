@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from ._ffmpeg import build_ffmpeg_command
+from .kinematics import VALID_TIMING_MODES, compile_stroke_kinematics
 from .palette import INK
 
 Color = Tuple[float, float, float]
@@ -384,9 +385,13 @@ class PackedStrokeBatch:
         "total_len",
         "num_strokes",
         "colors",
+        "kinematics",
+        "timing",
     )
 
-    def __init__(self, strokes: Sequence[Any]) -> None:
+    def __init__(self, strokes: Sequence[Any], timing: str = "kinematic") -> None:
+        if timing not in VALID_TIMING_MODES:
+            raise ValueError(f"timing must be one of {VALID_TIMING_MODES}, got {timing!r}")
         xs: List[float] = []
         ys: List[float] = []
         rs: List[float] = []
@@ -468,6 +473,8 @@ class PackedStrokeBatch:
         self.stroke_cum_len = cum
         self.total_len = float(acc_f32)
         self.colors = colors
+        self.timing = timing
+        self.kinematics = compile_stroke_kinematics(strokes, timing=timing)
 
 
 _POLY_MODES = {
@@ -590,7 +597,11 @@ class NativeWhiteboardScene:
         W: Optional[int] = None,
         H: Optional[int] = None,
         viewport_h: Optional[int] = None,
+        timing: str = "kinematic",
     ) -> None:
+        if timing not in VALID_TIMING_MODES:
+            raise ValueError(f"timing must be one of {VALID_TIMING_MODES}, got {timing!r}")
+        self.timing = timing
         lib = _load_native_lib()
         if lib is None:
             raise RuntimeError(f"InkFlow native library is unavailable ({_LIB_ERROR or 'no C compiler found'})")
@@ -614,7 +625,7 @@ class NativeWhiteboardScene:
         self._packed: List[Any] = []
         for kind, payload, _, _ in self.items:
             if kind == "strokes":
-                self._packed.append(PackedStrokeBatch(payload))
+                self._packed.append(PackedStrokeBatch(payload, timing=timing))
             elif kind == "poly":
                 self._packed.append(PackedPolyBatch(payload))
             else:
@@ -910,6 +921,7 @@ class NativeWhiteboardScene:
         active_done: int = 0
         active_partial_limit: float = 0.0
         active_has_partial: bool = False
+        active_lift_tip: Optional[Tuple[float, float, Color]] = None
         active_poly_lp: float = 0.0
 
         if self._baked_up_to < len(self.items):
@@ -920,12 +932,8 @@ class NativeWhiteboardScene:
                 if kind == "strokes":
                     packed = self._packed[self._baked_up_to]
                     if packed.num_strokes > 0 and active_p > 0.0:
-                        target_len = np.float32(np.float32(active_p) * np.float32(packed.total_len))
-                        done_count = int(np.searchsorted(packed.stroke_cum_len, target_len, side="right")) - 1
-                        if done_count < 0:
-                            done_count = 0
-                        elif done_count > packed.num_strokes:
-                            done_count = packed.num_strokes
+                        kstate = packed.kinematics.resolve(active_p)
+                        done_count = kstate.done_count
                         if done_count > self._active_sub_baked:
                             self._draw_strokes_range(
                                 self._baked_ptr,
@@ -937,9 +945,11 @@ class NativeWhiteboardScene:
                             )
                             self._active_sub_baked = done_count
                         active_done = done_count
-                        if done_count < packed.num_strokes and target_len > packed.stroke_cum_len[done_count]:
+                        if kstate.active_stroke >= 0:
                             active_has_partial = True
-                            active_partial_limit = float(np.float32(target_len - packed.stroke_cum_len[done_count]))
+                            active_partial_limit = kstate.partial_limit
+                        elif kstate.is_lift and kstate.tip_x is not None and kstate.tip_y is not None:
+                            active_lift_tip = (kstate.tip_x, kstate.tip_y, kstate.tip_color or INK)
                 elif kind == "poly":
                     packed = self._packed[self._baked_up_to]
                     n_poly = len(packed.polys)
@@ -1000,6 +1010,11 @@ class NativeWhiteboardScene:
                         1,
                         active_partial_limit,
                     )
+                    if tip is not None:
+                        is_drawing = True
+                elif active_lift_tip is not None:
+                    tool, tip = ("pen", active_lift_tip)
+                    is_drawing = False
             elif active_kind == "poly":
                 if active_has_partial:
                     packed = self._packed[self._baked_up_to]
@@ -1020,9 +1035,10 @@ class NativeWhiteboardScene:
                     )
             else:
                 tool, tip = self._draw_packed_item(self._frame_ptr, self._baked_up_to, active_p)
+                if tip is not None and tool in ("pen", "hl"):
+                    is_drawing = True
 
             if tip is not None and tool in ("pen", "hl"):
-                is_drawing = True
                 tx, ty = tip[0], tip[1]
                 if math.isfinite(tx) and math.isfinite(ty):
                     sprite = _bake_nib_sprite(tool, tip[2])
