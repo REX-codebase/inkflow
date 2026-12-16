@@ -237,25 +237,32 @@ def build_sticky_note_items(
         cy,
         angle_deg,
     )
-    items: List[RawItem] = [
-        ("poly", {"pts": poly_pts, "color": paper_color, "alpha": 0.92, "mode": "multiply"}),
-    ]
-
-    # Hand-drawn border + folded corner crease
+    # 1. Hand-drawn border + folded corner crease (drawn BEFORE paper wash)
     border_strokes: List[StrokeDict] = []
     loop = poly_pts + [poly_pts[0]]
     for ei, (p0, p1) in enumerate(zip(loop[:-1], loop[1:])):
         seg = [(p0[0] + (p1[0] - p0[0]) * k / 8, p0[1] + (p1[1] - p0[1]) * k / 8) for k in range(9)]
-        border_strokes.append({"pts": add_hand_wobble(seg, 0.55, seed + ei), "color": (0.45, 0.38, 0.16), "width": 1.8})
+        border_strokes.append(
+            {"pts": add_hand_wobble(seg, 0.55, seed + ei), "color": (0.45, 0.38, 0.16), "width": 1.8, "role": "outline"}
+        )
     crease = _rot_pts(
         [(cx + hw - fold, cy + hh), (cx + hw - fold, cy + hh - fold), (cx + hw, cy + hh - fold)],
         cx,
         cy,
         angle_deg,
     )
-    border_strokes.append({"pts": add_hand_wobble(crease, 0.4, seed + 9), "color": (0.45, 0.38, 0.16), "width": 1.5})
+    border_strokes.append(
+        {"pts": add_hand_wobble(crease, 0.4, seed + 9), "color": (0.45, 0.38, 0.16), "width": 1.5, "role": "outline"}
+    )
 
-    # Handwritten note lines inside the sticky note
+    items: List[RawItem] = [
+        ("strokes", border_strokes),
+        # 2. Tinted paper multiply wash swept inside the border
+        ("poly", {"pts": poly_pts, "color": paper_color, "alpha": 0.92, "mode": "multiply", "role": "wash"}),
+    ]
+
+    # 3. Handwritten note lines inside the sticky note (separate text stage)
+    text_strokes: List[StrokeDict] = []
     y_start = cy - 0.5 * (len(lines) * line_h) + 4.0
     for li, ln in enumerate(lines):
         lw = measure_line_width(ln, size=text_size)
@@ -265,9 +272,12 @@ def build_sticky_note_items(
             ln, x=lx, y=ly, size=text_size, color=ink_color, width=max(1.8, text_size * 0.085), seed=seed + 20 + li * 7
         )
         for st in st_list:
-            border_strokes.append({"pts": _rot_pts(st["pts"], cx, cy, angle_deg), "color": ink_color, "width": st["width"]})
+            text_strokes.append(
+                {"pts": _rot_pts(st["pts"], cx, cy, angle_deg), "color": ink_color, "width": st["width"], "role": "text"}
+            )
 
-    items.append(("strokes", border_strokes))
+    if text_strokes:
+        items.append(("strokes", text_strokes))
     return items
 
 

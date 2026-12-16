@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import cairo
 import cv2
@@ -58,6 +59,140 @@ def _strokes_total_px(strokes: Sequence[Any]) -> float:
     return total
 
 
+def _polygon_area_px2(pts: Sequence[Tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    acc = 0.0
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        acc += float(x0) * float(y1) - float(x1) * float(y0)
+    return abs(acc) * 0.5
+
+
+_ROLE_SPEED_MULT: Dict[str, float] = {
+    "text": 1.0,
+    "outline": 1.15,
+    "detail": 1.35,
+    "hatch": 3.8,
+    "wash": 1.0,
+    "mask": 1.0,
+}
+
+
+def _extract_item_role_and_speed(entry: Tuple[Any, ...]) -> Tuple[Optional[str], Optional[float]]:
+    """Extract optional (role, speed_mult) from item tuple metadata or payload dicts."""
+    role: Optional[str] = None
+    speed_mult: Optional[float] = None
+
+    meta: Any = None
+    if len(entry) >= 4:
+        meta = entry[3]
+    elif len(entry) == 3 and isinstance(entry[2], (str, dict)):
+        meta = entry[2]
+
+    if isinstance(meta, str):
+        role = meta.strip().lower()
+    elif isinstance(meta, dict):
+        if "role" in meta and meta["role"] is not None:
+            role = str(meta["role"]).strip().lower()
+        if "speed_mult" in meta and meta["speed_mult"] is not None:
+            speed_mult = float(meta["speed_mult"])
+
+    kind, payload = entry[0], entry[1]
+    if role is None or speed_mult is None:
+        if kind == "strokes" and payload:
+            first = payload[0]
+            if isinstance(first, dict):
+                if role is None and first.get("role") is not None:
+                    role = str(first["role"]).strip().lower()
+                if speed_mult is None and first.get("speed_mult") is not None:
+                    speed_mult = float(first["speed_mult"])
+        elif kind == "poly":
+            first = payload if isinstance(payload, dict) else (payload[0] if payload else None)
+            if isinstance(first, dict):
+                if role is None and first.get("role") is not None:
+                    role = str(first["role"]).strip().lower()
+                if speed_mult is None and first.get("speed_mult") is not None:
+                    speed_mult = float(first["speed_mult"])
+
+    return (role, speed_mult)
+
+
+def _poly_item_duration(
+    payload: Any,
+    poly_sec: float = 0.18,
+    hl_px_per_sec: float = 800.0,
+    speed_mult: Optional[float] = None,
+) -> float:
+    raw_list = [payload] if isinstance(payload, dict) else list(payload)
+    if not raw_list:
+        return 0.02
+    total_area = 0.0
+    n_anim = 0
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        mode = item.get("mode", "alpha_over")
+        animate = bool(item.get("animate", mode not in ("paper_copy", 0)))
+        if animate:
+            n_anim += 1
+            total_area += _polygon_area_px2(item.get("pts", []))
+    if n_anim == 0:
+        return 0.02
+    wash_px2_per_sec = 32000.0 * max(0.1, hl_px_per_sec / 800.0)
+    if speed_mult is not None and speed_mult > 0.0:
+        wash_px2_per_sec *= speed_mult
+    base = max(0.04, poly_sec * 0.45) * n_anim
+    dur = base + total_area / wash_px2_per_sec
+    return max(0.06, min(1.8 * n_anim, dur))
+
+
+def _poly_sweep_tip(
+    pts: Sequence[Tuple[float, float]],
+    p: float,
+    ux: float,
+    uy: float,
+) -> Tuple[float, float]:
+    s_vals = [float(x) * ux + float(y) * uy for x, y in pts]
+    s_min = min(s_vals)
+    s_max = max(s_vals)
+    s_tip = max(s_min, min(s_max, s_min + p * (s_max - s_min)))
+    px_perp, py_perp = -uy, ux
+    n = len(pts)
+    hit_count = 0
+    min_perp = 1e30
+    max_perp = -1e30
+    min_ix = min_iy = max_ix = max_iy = 0.0
+    for i in range(n):
+        j = (i - 1) % n
+        x0, y0 = float(pts[j][0]), float(pts[j][1])
+        x1, y1 = float(pts[i][0]), float(pts[i][1])
+        s0, s1 = s_vals[j], s_vals[i]
+        if (s0 <= s_tip <= s1) or (s1 <= s_tip <= s0):
+            ds = s1 - s0
+            if abs(ds) > 1e-6:
+                t = (s_tip - s0) / ds
+                ix = x0 + t * (x1 - x0)
+                iy = y0 + t * (y1 - y0)
+            else:
+                ix = 0.5 * (x0 + x1)
+                iy = 0.5 * (y0 + y1)
+            pv = ix * px_perp + iy * py_perp
+            if hit_count == 0 or pv < min_perp:
+                min_perp = pv
+                min_ix, min_iy = ix, iy
+            if hit_count == 0 or pv > max_perp:
+                max_perp = pv
+                max_ix, max_iy = ix, iy
+            hit_count += 1
+    if hit_count > 0:
+        return (0.5 * (min_ix + max_ix), 0.5 * (min_iy + max_iy))
+    best_i = min(range(n), key=lambda idx: abs(s_vals[idx] - s_tip))
+    return (float(pts[best_i][0]), float(pts[best_i][1]))
+
+
 def schedule_by_speed(
     items: Sequence[Tuple[Any, ...]],
     glyph_px_per_sec: float = 380.0,
@@ -70,10 +205,12 @@ def schedule_by_speed(
 ) -> Tuple[List[ScheduledItem], float]:
     """Schedule items by true physical pen speed (pixels/sec) so glyphs never rush.
 
-    Accepts 2-tuples ``(kind, payload)`` or 3-tuples ``(kind, payload, _)`` and
-    returns ``(scheduled_items, recommended_duration_s)``. Lower ``glyph_px_per_sec``
-    (e.g. 220) gives slow, deliberate calligraphy; higher values (e.g. 700) give a
-    brisk speed-sketch.
+    Accepts 2-tuples ``(kind, payload)``, 3-tuples ``(kind, payload, weight_or_meta)``,
+    or 4-tuples ``(kind, payload, weight, meta)`` and returns
+    ``(scheduled_items, recommended_duration_s)``. Optional role metadata
+    (``"outline"``, ``"text"``, ``"detail"``, ``"hatch"``, ``"wash"``, ``"mask"``)
+    or ``speed_mult`` adjusts per-stage pacing while polygon wash duration scales
+    with polygon area.
     """
     if glyph_px_per_sec <= 0.0 or hl_px_per_sec <= 0.0:
         raise ValueError("glyph_px_per_sec and hl_px_per_sec must be > 0")
@@ -83,14 +220,22 @@ def schedule_by_speed(
     durations: List[Tuple[str, Any, float]] = []
     for entry in items:
         kind, payload = entry[0], entry[1]
+        role, speed_mult = _extract_item_role_and_speed(entry)
         if kind == "strokes":
             px = _strokes_total_px(payload)
-            dur = max(0.08, px / glyph_px_per_sec)
+            eff_mult = speed_mult if (speed_mult is not None and speed_mult > 0.0) else _ROLE_SPEED_MULT.get(role or "", 1.0)
+            raw_dur = px / (glyph_px_per_sec * eff_mult)
+            if role == "hatch":
+                cap_s = 2.8 * (380.0 / glyph_px_per_sec)
+                dur = max(0.08, (cap_s * raw_dur) / (cap_s + raw_dur))
+            else:
+                dur = max(0.08, raw_dur)
         elif kind == "hl":
             w = float(payload[2]) if len(payload) >= 3 else 200.0
-            dur = max(0.15, w / hl_px_per_sec)
+            eff_mult = speed_mult if (speed_mult is not None and speed_mult > 0.0) else 1.0
+            dur = max(0.15, w / (hl_px_per_sec * eff_mult))
         elif kind == "poly":
-            dur = max(0.04, poly_sec)
+            dur = _poly_item_duration(payload, poly_sec=poly_sec, hl_px_per_sec=hl_px_per_sec, speed_mult=speed_mult)
         elif kind == "art":
             dur = max(0.5, art_sec)
         else:
@@ -219,6 +364,7 @@ class IncrementalWhiteboardScene:
             if n_poly == 0 or p <= 0.0:
                 return (None, None)
             scaled = p * n_poly if n_poly > 1 else p
+            active_tip: Optional[Tuple[float, float, Tuple[float, float, float]]] = None
             for k, item in enumerate(raw_list):
                 lp = p if n_poly == 1 else max(0.0, min(1.0, scaled - k))
                 if lp <= 0.001:
@@ -227,26 +373,68 @@ class IncrementalWhiteboardScene:
                 if len(pts) < 3:
                     continue
                 mode = item.get("mode", "alpha_over")
-                col = item.get("color", (0.0, 0.0, 0.0))
-                alpha = float(item.get("alpha", 1.0)) * lp
+                col_raw = item.get("color", (0.0, 0.0, 0.0))
+                col = (float(col_raw[0]), float(col_raw[1]), float(col_raw[2]))
+                base_alpha = float(item.get("alpha", 1.0))
+                animate = bool(item.get("animate", mode not in ("paper_copy", 0)))
+                rad = math.radians(float(item.get("sweep_angle", 22.0)))
+                ux, uy = math.cos(rad), math.sin(rad)
+
+                s_vals = [float(px) * ux + float(py) * uy for px, py in pts]
+                s_min, s_max = min(s_vals), max(s_vals)
+                span = s_max - s_min
+                use_sweep = animate and lp < 0.999 and span >= 1e-3
+
                 ctx.save()
                 ctx.move_to(pts[0][0], pts[0][1])
                 for px, py in pts[1:]:
                     ctx.line_to(px, py)
                 ctx.close_path()
-                if mode in ("paper_copy", 0):
-                    ctx.clip()
-                    ctx.set_source_surface(self._paper_surf, 0, 0)
-                    ctx.paint_with_alpha(alpha)
-                elif mode in ("multiply", 1):
-                    ctx.set_operator(cairo.OPERATOR_MULTIPLY)
-                    ctx.set_source_rgba(col[0], col[1], col[2], alpha)
-                    ctx.fill()
+
+                if use_sweep:
+                    feather = max(8.0, min(28.0, span * 0.14))
+                    head = s_min + lp * (span + feather)
+                    s0 = head - feather
+                    grad = cairo.LinearGradient(ux * s0, uy * s0, ux * head, uy * head)
+                    grad.set_extend(cairo.EXTEND_PAD)
+                    if mode in ("paper_copy", 0):
+                        grad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, base_alpha)
+                        grad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+                        ctx.clip()
+                        ctx.set_source_surface(self._paper_surf, 0, 0)
+                        ctx.mask(grad)
+                    elif mode in ("multiply", 1):
+                        grad.add_color_stop_rgba(0.0, col[0], col[1], col[2], base_alpha)
+                        grad.add_color_stop_rgba(1.0, col[0], col[1], col[2], 0.0)
+                        ctx.set_operator(cairo.OPERATOR_MULTIPLY)
+                        ctx.set_source(grad)
+                        ctx.fill()
+                    else:
+                        grad.add_color_stop_rgba(0.0, col[0], col[1], col[2], base_alpha)
+                        grad.add_color_stop_rgba(1.0, col[0], col[1], col[2], 0.0)
+                        ctx.set_operator(cairo.OPERATOR_OVER)
+                        ctx.set_source(grad)
+                        ctx.fill()
                 else:
-                    ctx.set_operator(cairo.OPERATOR_OVER)
-                    ctx.set_source_rgba(col[0], col[1], col[2], alpha)
-                    ctx.fill()
+                    if mode in ("paper_copy", 0):
+                        ctx.clip()
+                        ctx.set_source_surface(self._paper_surf, 0, 0)
+                        ctx.paint_with_alpha(base_alpha)
+                    elif mode in ("multiply", 1):
+                        ctx.set_operator(cairo.OPERATOR_MULTIPLY)
+                        ctx.set_source_rgba(col[0], col[1], col[2], base_alpha)
+                        ctx.fill()
+                    else:
+                        ctx.set_operator(cairo.OPERATOR_OVER)
+                        ctx.set_source_rgba(col[0], col[1], col[2], base_alpha)
+                        ctx.fill()
                 ctx.restore()
+
+                if animate and lp < 1.0:
+                    tx, ty = _poly_sweep_tip(pts, lp, ux, uy)
+                    active_tip = (tx, ty, col)
+            if active_tip is not None:
+                return ("hl", active_tip)
             return (None, None)
         if kind == "art" and isinstance(payload, TracedWatercolorArt):
             return ("pen", payload.draw(ctx, p, view_top=0, view_bot=self.H))

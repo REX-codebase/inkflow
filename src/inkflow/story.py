@@ -22,7 +22,13 @@ from .palette import CRIMSON, HL_BLUE, HL_GREEN, HL_PINK, HL_YELLOW, INK, ROYAL,
 from .native_backend import create_notebook_paper_native, native_available
 from .surface import create_notebook_paper_surface
 from .papermap import PaperMap3D, build_arc_3d_items, build_map_pin_items, build_popup_landmark_items
-from .scene import IncrementalWhiteboardScene, _strokes_total_px
+from .scene import (
+    IncrementalWhiteboardScene,
+    _ROLE_SPEED_MULT,
+    _extract_item_role_and_speed,
+    _poly_item_duration,
+    _strokes_total_px,
+)
 from .voice import (
     VoiceProfile,
     VoiceSegment,
@@ -42,8 +48,8 @@ def _norm_items(raw_items: List[RawItem]) -> List[RawItem]:
     for kind, payload in raw_items:
         if kind == "poly" and isinstance(payload, tuple):
             pts, col, alpha = payload[0], payload[1], payload[2]
-            mode = payload[3] if len(payload) > 3 else ("multiply" if alpha < 0.35 else "alpha_over")
-            out.append(("poly", {"pts": pts, "color": col, "alpha": float(alpha), "mode": mode}))
+            mode = payload[3] if len(payload) > 3 else "multiply"
+            out.append(("poly", {"pts": pts, "color": col, "alpha": float(alpha), "mode": mode, "role": "wash"}))
         elif kind == "strokes":
             sts = []
             for st in payload:
@@ -51,9 +57,22 @@ def _norm_items(raw_items: List[RawItem]) -> List[RawItem]:
                     sts.append(st)
                 else:
                     sts.append({"pts": st[0], "color": st[1], "width": float(st[2])})
-            out.append(("strokes", sts))
+            if sts:
+                out.append(("strokes", sts))
         else:
             out.append((kind, payload))
+    return out
+
+
+def _tag_strokes(strokes: Sequence[Any], role: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for st in strokes:
+        if isinstance(st, dict):
+            d = dict(st)
+            d.setdefault("role", role)
+            out.append(d)
+        else:
+            out.append({"pts": st[0], "color": st[1], "width": float(st[2]), "role": role})
     return out
 
 
@@ -82,7 +101,7 @@ def build_actor_items(
     foot_y = cy + 0.44 * s
 
     items: List[RawItem] = []
-    # Soft parchment head & torso fill so actor pops off ruled lines
+    # Soft parchment head & torso geometry
     ang = np.linspace(0.0, 2.0 * math.pi, 24)
     head_pts = [(float(cx + r_head * math.cos(a)), float(head_cy + r_head * math.sin(a))) for a in ang]
     torso_pts = [
@@ -91,84 +110,95 @@ def build_actor_items(
         (cx + 0.16 * s, body_bot),
         (cx - 0.16 * s, body_bot),
     ]
-    items.append(("poly", (head_pts, (0.99, 0.98, 0.95), 0.95)))
-    items.append(("poly", (torso_pts, (0.96, 0.95, 0.91), 0.92)))
 
-    strokes: List[Tuple[List[Point], Color, float]] = [
+    # 1. Structural body outline (head, torso, legs)
+    outline_strokes: List[Any] = [
         (add_hand_wobble(head_pts + [head_pts[0]], amp=1.0, seed=seed), color, 2.8),
         (add_hand_wobble(torso_pts + [torso_pts[0]], amp=1.0, seed=seed + 1), color, 2.6),
         # Legs
         ([(cx - 0.07 * s, body_bot), (cx - 0.10 * s, foot_y), (cx - 0.16 * s, foot_y)], color, 2.8),
         ([(cx + 0.07 * s, body_bot), (cx + 0.10 * s, foot_y), (cx + 0.16 * s, foot_y)], color, 2.8),
     ]
+    items.append(("strokes", _tag_strokes(outline_strokes, "outline")))
 
-    # Eyes, brows, mouth & arms per pose
+    # 2. Multiply washes for head & torso (swept after outlines)
+    items.append(("poly", (head_pts, (0.99, 0.98, 0.95), 0.95, "multiply")))
+    items.append(("poly", (torso_pts, (0.96, 0.95, 0.91), 0.92, "multiply")))
+
+    # 3. Eyes, brows, mouth & arms per pose (detail stage)
+    detail_strokes: List[Any] = []
+    prop_items: List[RawItem] = []
     ey = head_cy - 0.03 * s
     ex_off = 0.07 * s
     if p == "panicking":
         # Wide O eyes, screaming mouth, arms thrown up, sweat drops
         for sign in (-1, 1):
             ec = [(float(cx + sign * ex_off + 0.03 * s * math.cos(a)), float(ey + 0.03 * s * math.sin(a))) for a in np.linspace(0, 6.28, 12)]
-            strokes.append((ec, color, 2.0))
+            detail_strokes.append((ec, color, 2.0))
         mouth = [(float(cx + 0.045 * s * math.cos(a)), float(head_cy + 0.08 * s + 0.055 * s * math.sin(a))) for a in np.linspace(0, 6.28, 14)]
-        strokes.append((mouth, accent, 2.3))
-        strokes.append(([(cx - 0.14 * s, body_top + 0.05 * s), (cx - 0.34 * s, head_cy - 0.12 * s)], color, 2.6))
-        strokes.append(([(cx + 0.14 * s, body_top + 0.05 * s), (cx + 0.34 * s, head_cy - 0.12 * s)], color, 2.6))
+        detail_strokes.append((mouth, accent, 2.3))
+        detail_strokes.append(([(cx - 0.14 * s, body_top + 0.05 * s), (cx - 0.34 * s, head_cy - 0.12 * s)], color, 2.6))
+        detail_strokes.append(([(cx + 0.14 * s, body_top + 0.05 * s), (cx + 0.34 * s, head_cy - 0.12 * s)], color, 2.6))
         # Motion/sweat ticks
-        strokes.append(([(cx - 0.28 * s, head_cy - 0.20 * s), (cx - 0.34 * s, head_cy - 0.26 * s)], ROYAL, 2.0))
-        strokes.append(([(cx + 0.28 * s, head_cy - 0.20 * s), (cx + 0.34 * s, head_cy - 0.26 * s)], ROYAL, 2.0))
+        detail_strokes.append(([(cx - 0.28 * s, head_cy - 0.20 * s), (cx - 0.34 * s, head_cy - 0.26 * s)], ROYAL, 2.0))
+        detail_strokes.append(([(cx + 0.28 * s, head_cy - 0.20 * s), (cx + 0.34 * s, head_cy - 0.26 * s)], ROYAL, 2.0))
     elif p == "scheming":
         # V-shaped furrowed brows, sly grin, rubbing hands
-        strokes.append(([(cx - 0.11 * s, ey - 0.04 * s), (cx - 0.03 * s, ey - 0.01 * s)], color, 2.4))
-        strokes.append(([(cx + 0.11 * s, ey - 0.04 * s), (cx + 0.03 * s, ey - 0.01 * s)], color, 2.4))
-        strokes.append(([(cx - ex_off - 2, ey + 2), (cx - ex_off + 2, ey + 2)], color, 3.8))
-        strokes.append(([(cx + ex_off - 2, ey + 2), (cx + ex_off + 2, ey + 2)], color, 3.8))
+        detail_strokes.append(([(cx - 0.11 * s, ey - 0.04 * s), (cx - 0.03 * s, ey - 0.01 * s)], color, 2.4))
+        detail_strokes.append(([(cx + 0.11 * s, ey - 0.04 * s), (cx + 0.03 * s, ey - 0.01 * s)], color, 2.4))
+        detail_strokes.append(([(cx - ex_off - 2, ey + 2), (cx - ex_off + 2, ey + 2)], color, 3.8))
+        detail_strokes.append(([(cx + ex_off - 2, ey + 2), (cx + ex_off + 2, ey + 2)], color, 3.8))
         grin = [(cx - 0.08 * s, head_cy + 0.07 * s), (cx, head_cy + 0.11 * s), (cx + 0.09 * s, head_cy + 0.05 * s)]
-        strokes.append((grin, accent, 2.4))
-        strokes.append(([(cx - 0.14 * s, body_top + 0.06 * s), (cx - 0.02 * s, body_top + 0.16 * s)], color, 2.6))
-        strokes.append(([(cx + 0.14 * s, body_top + 0.06 * s), (cx + 0.02 * s, body_top + 0.16 * s)], color, 2.6))
+        detail_strokes.append((grin, accent, 2.4))
+        detail_strokes.append(([(cx - 0.14 * s, body_top + 0.06 * s), (cx - 0.02 * s, body_top + 0.16 * s)], color, 2.6))
+        detail_strokes.append(([(cx + 0.14 * s, body_top + 0.06 * s), (cx + 0.02 * s, body_top + 0.16 * s)], color, 2.6))
     elif p == "laughing":
         # Happy ^_^ eyes, big D-shaped laugh mouth, leaning back
         for sign in (-1, 1):
             arc = [(cx + sign * ex_off - 0.035 * s, ey + 0.01 * s), (cx + sign * ex_off, ey - 0.03 * s), (cx + sign * ex_off + 0.035 * s, ey + 0.01 * s)]
-            strokes.append((arc, color, 2.4))
+            detail_strokes.append((arc, color, 2.4))
         m_pts = [(cx - 0.09 * s, head_cy + 0.05 * s), (cx + 0.09 * s, head_cy + 0.05 * s), (cx + 0.06 * s, head_cy + 0.13 * s), (cx - 0.06 * s, head_cy + 0.13 * s), (cx - 0.09 * s, head_cy + 0.05 * s)]
-        strokes.append((m_pts, accent, 2.3))
-        strokes.append(([(cx - 0.14 * s, body_top + 0.06 * s), (cx - 0.24 * s, body_top + 0.20 * s), (cx - 0.10 * s, body_top + 0.24 * s)], color, 2.6))
-        strokes.append(([(cx + 0.14 * s, body_top + 0.06 * s), (cx + 0.24 * s, body_top + 0.20 * s), (cx + 0.10 * s, body_top + 0.24 * s)], color, 2.6))
+        detail_strokes.append((m_pts, accent, 2.3))
+        detail_strokes.append(([(cx - 0.14 * s, body_top + 0.06 * s), (cx - 0.24 * s, body_top + 0.20 * s), (cx - 0.10 * s, body_top + 0.24 * s)], color, 2.6))
+        detail_strokes.append(([(cx + 0.14 * s, body_top + 0.06 * s), (cx + 0.24 * s, body_top + 0.20 * s), (cx + 0.10 * s, body_top + 0.24 * s)], color, 2.6))
     elif p == "smug":
         # Half-lidded eyes, side smirk, hand on hip
         for sign in (-1, 1):
-            strokes.append(([(cx + sign * ex_off - 0.04 * s, ey), (cx + sign * ex_off + 0.04 * s, ey)], color, 2.4))
-            strokes.append(([(cx + sign * ex_off, ey + 0.02 * s), (cx + sign * ex_off + 1.5, ey + 0.02 * s)], color, 3.6))
-        strokes.append(([(cx - 0.05 * s, head_cy + 0.09 * s), (cx + 0.08 * s, head_cy + 0.05 * s)], color, 2.4))
-        strokes.append(([(cx - 0.14 * s, body_top + 0.05 * s), (cx - 0.26 * s, body_top + 0.16 * s), (cx - 0.14 * s, body_bot - 0.02 * s)], color, 2.6))
-        strokes.append(([(cx + 0.14 * s, body_top + 0.05 * s), (cx + 0.24 * s, body_bot - 0.04 * s)], color, 2.6))
+            detail_strokes.append(([(cx + sign * ex_off - 0.04 * s, ey), (cx + sign * ex_off + 0.04 * s, ey)], color, 2.4))
+            detail_strokes.append(([(cx + sign * ex_off, ey + 0.02 * s), (cx + sign * ex_off + 1.5, ey + 0.02 * s)], color, 3.6))
+        detail_strokes.append(([(cx - 0.05 * s, head_cy + 0.09 * s), (cx + 0.08 * s, head_cy + 0.05 * s)], color, 2.4))
+        detail_strokes.append(([(cx - 0.14 * s, body_top + 0.05 * s), (cx - 0.26 * s, body_top + 0.16 * s), (cx - 0.14 * s, body_bot - 0.02 * s)], color, 2.6))
+        detail_strokes.append(([(cx + 0.14 * s, body_top + 0.05 * s), (cx + 0.24 * s, body_bot - 0.04 * s)], color, 2.6))
     elif p == "eureka":
         # Bright eyes, smiling, pointing finger up + lightbulb above head
-        strokes.append(([(cx - ex_off, ey), (cx - ex_off + 1.5, ey)], color, 4.0))
-        strokes.append(([(cx + ex_off, ey), (cx + ex_off + 1.5, ey)], color, 4.0))
-        strokes.append(([(cx - 0.06 * s, head_cy + 0.07 * s), (cx, head_cy + 0.11 * s), (cx + 0.06 * s, head_cy + 0.07 * s)], color, 2.4))
-        strokes.append(([(cx + 0.14 * s, body_top + 0.06 * s), (cx + 0.28 * s, head_cy - 0.06 * s)], color, 2.6))
-        strokes.append(([(cx - 0.14 * s, body_top + 0.06 * s), (cx - 0.22 * s, body_bot - 0.04 * s)], color, 2.6))
-        # Tiny glowing bulb above head
+        detail_strokes.append(([(cx - ex_off, ey), (cx - ex_off + 1.5, ey)], color, 4.0))
+        detail_strokes.append(([(cx + ex_off, ey), (cx + ex_off + 1.5, ey)], color, 4.0))
+        detail_strokes.append(([(cx - 0.06 * s, head_cy + 0.07 * s), (cx, head_cy + 0.11 * s), (cx + 0.06 * s, head_cy + 0.07 * s)], color, 2.4))
+        detail_strokes.append(([(cx + 0.14 * s, body_top + 0.06 * s), (cx + 0.28 * s, head_cy - 0.06 * s)], color, 2.6))
+        detail_strokes.append(([(cx - 0.14 * s, body_top + 0.06 * s), (cx - 0.22 * s, body_bot - 0.04 * s)], color, 2.6))
+        # Tiny glowing bulb above head (outline -> wash)
         by = head_cy - r_head - 0.16 * s
         bulb = [(float(cx + 0.065 * s * math.cos(a)), float(by + 0.065 * s * math.sin(a))) for a in np.linspace(0, 6.28, 16)]
-        items.append(("poly", (bulb, (0.99, 0.88, 0.30), 0.90)))
-        strokes.append((bulb, color, 2.0))
+        bulb_strokes: List[Any] = [(bulb, color, 2.0)]
         for k in range(5):
             ra = -math.pi * 0.85 + k * (math.pi * 0.425)
-            strokes.append(([(cx + 0.09 * s * math.cos(ra), by + 0.09 * s * math.sin(ra)), (cx + 0.14 * s * math.cos(ra), by + 0.14 * s * math.sin(ra))], accent, 1.8))
+            bulb_strokes.append(([(cx + 0.09 * s * math.cos(ra), by + 0.09 * s * math.sin(ra)), (cx + 0.14 * s * math.cos(ra), by + 0.14 * s * math.sin(ra))], accent, 1.8))
+        prop_items.append(("strokes", _tag_strokes(bulb_strokes, "detail")))
+        prop_items.append(("poly", (bulb, (0.99, 0.88, 0.30), 0.90, "multiply")))
     else:
         # Default: confused (tilted eyebrows, squiggle mouth, scratching head + "?" above)
-        strokes.append(([(cx - ex_off, ey), (cx - ex_off + 1.5, ey)], color, 3.8))
-        strokes.append(([(cx + ex_off, ey), (cx + ex_off + 1.5, ey)], color, 3.8))
-        strokes.append(([(cx - 0.06 * s, head_cy + 0.09 * s), (cx, head_cy + 0.07 * s), (cx + 0.06 * s, head_cy + 0.10 * s)], color, 2.2))
-        strokes.append(([(cx - 0.14 * s, body_top + 0.06 * s), (cx - 0.26 * s, head_cy + 0.02 * s), (cx - 0.18 * s, head_cy - 0.10 * s)], color, 2.6))
-        strokes.append(([(cx + 0.14 * s, body_top + 0.06 * s), (cx + 0.22 * s, body_bot - 0.04 * s)], color, 2.6))
-        strokes.extend(build_handwriting_strokes("?", x=cx + 0.14 * s, y=head_cy - r_head - 0.22 * s, size=28.0, color=accent, width=2.4, seed=seed + 5))
+        detail_strokes.append(([(cx - ex_off, ey), (cx - ex_off + 1.5, ey)], color, 3.8))
+        detail_strokes.append(([(cx + ex_off, ey), (cx + ex_off + 1.5, ey)], color, 3.8))
+        detail_strokes.append(([(cx - 0.06 * s, head_cy + 0.09 * s), (cx, head_cy + 0.07 * s), (cx + 0.06 * s, head_cy + 0.10 * s)], color, 2.2))
+        detail_strokes.append(([(cx - 0.14 * s, body_top + 0.06 * s), (cx - 0.26 * s, head_cy + 0.02 * s), (cx - 0.18 * s, head_cy - 0.10 * s)], color, 2.6))
+        detail_strokes.append(([(cx + 0.14 * s, body_top + 0.06 * s), (cx + 0.22 * s, body_bot - 0.04 * s)], color, 2.6))
+        detail_strokes.extend(build_handwriting_strokes("?", x=cx + 0.14 * s, y=head_cy - r_head - 0.22 * s, size=28.0, color=accent, width=2.4, seed=seed + 5))
 
-    # Optional tiny crown prop
+    if detail_strokes:
+        items.append(("strokes", _tag_strokes(detail_strokes, "detail")))
+    items.extend(prop_items)
+
+    # 4. Optional tiny crown prop (outline -> multiply wash)
     if prop and prop.lower() == "crown":
         cy_c = head_cy - r_head + 2.0
         crown = [
@@ -176,30 +206,29 @@ def build_actor_items(
             (cx, cy_c - 0.15 * s), (cx + 0.05 * s, cy_c - 0.06 * s), (cx + 0.14 * s, cy_c - 0.12 * s),
             (cx + 0.12 * s, cy_c),
         ]
-        items.append(("poly", (crown, (0.96, 0.78, 0.22), 0.94)))
-        strokes.append((crown + [crown[0]], color, 2.0))
+        items.append(("strokes", _tag_strokes([(crown + [crown[0]], color, 2.0)], "detail")))
+        items.append(("poly", (crown, (0.96, 0.78, 0.22), 0.94, "multiply")))
 
-    # Optional comic speech bubble
+    # 5. Optional comic speech bubble (separate text stage)
     if speech:
         b_size = 136.0
         tsz = max(18.0, b_size * 0.19)
         tw = measure_line_width(speech, size=tsz)
         rx = max((b_size * 0.5) * 0.85, tw * 0.5 + 26.0)
         ry = max((b_size * 0.5) * 0.46, tsz * 1.15)
-        strokes.extend(
-            build_doodle_strokes(
-                "speech_bubble",
-                cx=cx + 0.42 * s + rx,
-                cy=head_cy - 0.08 * s - ry * 1.15,
-                size=b_size,
-                color=color,
-                accent=accent,
-                text=speech,
-                seed=seed + 19,
-            )
+        speech_strokes = build_doodle_strokes(
+            "speech_bubble",
+            cx=cx + 0.42 * s + rx,
+            cy=head_cy - 0.08 * s - ry * 1.15,
+            size=b_size,
+            color=color,
+            accent=accent,
+            text=speech,
+            seed=seed + 19,
         )
+        if speech_strokes:
+            items.append(("strokes", _tag_strokes(speech_strokes, "text")))
 
-    items.append(("strokes", strokes))
     return _norm_items(items)
 
 
@@ -217,27 +246,39 @@ def build_timeline_items(
 ) -> List[RawItem]:
     """Build a horizontal hand-drawn history timeline with pennant year flags and descriptions."""
     items: List[RawItem] = []
-    strokes: List[Tuple[List[Point], Color, float]] = [
+    # 1. Main timeline axis + arrowhead
+    axis_strokes: List[Any] = [
         hand_line_stroke((x0, y), (x1, y), color=color, width=3.2, seed=seed)[0],
         ([(x1 - 14.0, y - 9.0), (x1, y), (x1 - 14.0, y + 9.0)], color, 3.0),
     ]
+    items.append(("strokes", _tag_strokes(axis_strokes, "outline")))
+
+    # 2. Flag poles + pennant outlines, 3. pennant washes, 4. handwritten labels
+    flag_strokes: List[Any] = []
+    pennant_washes: List[Dict[str, Any]] = []
+    label_strokes: List[Any] = []
     n = max(1, len(milestones))
     for i, (year, desc) in enumerate(milestones):
         frac = 0.12 + 0.76 * (i / max(1, n - 1)) if n > 1 else 0.5
         mx = x0 + (x1 - x0) * frac
-        # Flag pole + pennant above line
         pole_top = y - 64.0
-        strokes.append(([(mx, y + 10.0), (mx, pole_top)], color, 2.6))
+        flag_strokes.append(([(mx, y + 10.0), (mx, pole_top)], color, 2.6))
         pennant = [(mx, pole_top), (mx + 96.0, pole_top), (mx + 82.0, pole_top + 19.0), (mx + 96.0, pole_top + 38.0), (mx, pole_top + 38.0)]
-        items.append(("poly", (pennant, (0.98, 0.90, 0.66), 0.92)))
-        strokes.append((add_hand_wobble(pennant + [pennant[0]], amp=1.0, seed=seed + i * 7), accent, 2.2))
-        strokes.extend(build_handwriting_strokes(str(year), x=mx + 10.0, y=pole_top + 6.0, size=24.0, color=INK, width=2.2, seed=seed + i * 11))
+        flag_strokes.append((add_hand_wobble(pennant + [pennant[0]], amp=1.0, seed=seed + i * 7), accent, 2.2))
+        pennant_washes.append({"pts": pennant, "color": (0.98, 0.90, 0.66), "alpha": 0.92, "mode": "multiply", "role": "wash"})
+        label_strokes.extend(build_handwriting_strokes(str(year), x=mx + 10.0, y=pole_top + 6.0, size=24.0, color=INK, width=2.2, seed=seed + i * 11))
         # Description below line
         lines = _wrap_text_lines(desc, size=22.0, max_w=min(280.0, (x1 - x0) / max(1, n) - 24.0))
         for li, ln in enumerate(lines):
             lw = measure_line_width(ln, size=22.0)
-            strokes.extend(build_handwriting_strokes(ln, x=mx - 0.5 * lw, y=y + 24.0 + li * 30.0, size=22.0, color=color, width=1.9, seed=seed + i * 19 + li))
-    items.append(("strokes", strokes))
+            label_strokes.extend(build_handwriting_strokes(ln, x=mx - 0.5 * lw, y=y + 24.0 + li * 30.0, size=22.0, color=color, width=1.9, seed=seed + i * 19 + li))
+
+    if flag_strokes:
+        items.append(("strokes", _tag_strokes(flag_strokes, "outline")))
+    if pennant_washes:
+        items.append(("poly", pennant_washes))
+    if label_strokes:
+        items.append(("strokes", _tag_strokes(label_strokes, "text")))
     return _norm_items(items)
 
 
@@ -262,24 +303,33 @@ def build_balance_scale_items(
     pan_drop = 0.48 * s
 
     base_poly = [(cx - 0.42 * s, cy + 0.56 * s), (cx + 0.42 * s, cy + 0.56 * s), (cx + 0.30 * s, cy + 0.42 * s), (cx - 0.30 * s, cy + 0.42 * s)]
-    items: List[RawItem] = [("poly", (base_poly, (0.76, 0.62, 0.46), 0.90))]
-    strokes: List[Tuple[List[Point], Color, float]] = [
+    outline_strokes: List[Any] = [
         (add_hand_wobble(base_poly + [base_poly[0]], amp=1.0, seed=seed), color, 2.6),
         ([(cx, cy + 0.42 * s), piv], color, 3.6),
         (add_hand_wobble([lp, rp], amp=1.2, seed=seed + 1), color, 3.2),
     ]
+    wash_polys: List[Dict[str, Any]] = [
+        {"pts": base_poly, "color": (0.76, 0.62, 0.46), "alpha": 0.90, "mode": "multiply", "role": "wash"},
+    ]
+    label_strokes: List[Any] = []
     for (px, py), lbl in [(lp, left_label), (rp, right_label)]:
         py_pan = py + pan_drop
         pan = [(px - 0.28 * s, py_pan), (px + 0.28 * s, py_pan), (px + 0.20 * s, py_pan + 0.11 * s), (px - 0.20 * s, py_pan + 0.11 * s)]
-        items.append(("poly", (pan, (0.94, 0.86, 0.66), 0.92)))
-        strokes.extend([
+        outline_strokes.extend([
             ([(px, py), (px - 0.24 * s, py_pan)], SEPIA, 1.8),
             ([(px, py), (px + 0.24 * s, py_pan)], SEPIA, 1.8),
             (add_hand_wobble(pan + [pan[0]], amp=1.0, seed=seed + 3), color, 2.4),
         ])
+        wash_polys.append({"pts": pan, "color": (0.94, 0.86, 0.66), "alpha": 0.92, "mode": "multiply", "role": "wash"})
         lw = measure_line_width(lbl, size=24.0)
-        strokes.extend(build_handwriting_strokes(lbl, x=px - 0.5 * lw, y=py_pan - 34.0, size=24.0, color=accent, width=2.2, seed=seed + 5))
-    items.append(("strokes", strokes))
+        label_strokes.extend(build_handwriting_strokes(lbl, x=px - 0.5 * lw, y=py_pan - 34.0, size=24.0, color=accent, width=2.2, seed=seed + 5))
+
+    items: List[RawItem] = [
+        ("strokes", _tag_strokes(outline_strokes, "outline")),
+        ("poly", wash_polys),
+    ]
+    if label_strokes:
+        items.append(("strokes", _tag_strokes(label_strokes, "text")))
     return _norm_items(items)
 
 
@@ -306,25 +356,28 @@ def build_wax_treaty_items(
     seal_c = _rot(w * 0.22, h * 0.22)
     seal_pts = [(float(seal_c[0] + 22.0 * math.cos(a)), float(seal_c[1] + 22.0 * math.sin(a))) for a in np.linspace(0, 6.28, 18)]
 
-    items: List[RawItem] = [
-        ("poly", (sh, (0.16, 0.14, 0.12), 0.16)),
-        ("poly", (corners, (0.96, 0.91, 0.78), 0.96)),
-        ("poly", (seal_pts, CRIMSON, 0.94)),
-    ]
-    strokes: List[Tuple[List[Point], Color, float]] = [
+    outline_strokes: List[Any] = [
         (add_hand_wobble(corners + [corners[0]], amp=1.6, seed=seed), SEPIA, 2.4),
         (seal_pts + [seal_pts[0]], INK, 1.8),
     ]
-    # Faux parchment text lines + title
+    text_strokes: List[Any] = []
     lw = measure_line_width(title, size=24.0)
-    strokes.extend(build_handwriting_strokes(title, x=cx - 0.5 * lw, y=cy - h * 0.34, size=24.0, color=INK, width=2.2, seed=seed + 1))
+    text_strokes.extend(build_handwriting_strokes(title, x=cx - 0.5 * lw, y=cy - h * 0.34, size=24.0, color=INK, width=2.2, seed=seed + 1))
     if subtitle:
         sw = measure_line_width(subtitle, size=19.0)
-        strokes.extend(build_handwriting_strokes(subtitle, x=cx - 0.5 * sw, y=cy - h * 0.12, size=19.0, color=CRIMSON, width=1.9, seed=seed + 2))
+        text_strokes.extend(build_handwriting_strokes(subtitle, x=cx - 0.5 * sw, y=cy - h * 0.12, size=19.0, color=CRIMSON, width=1.9, seed=seed + 2))
     for k in range(3):
         ly = h * (0.08 + k * 0.11)
-        strokes.append(([_rot(-w * 0.38, ly), _rot(w * 0.04, ly)], SEPIA, 1.6))
-    items.append(("strokes", strokes))
+        text_strokes.append(([_rot(-w * 0.38, ly), _rot(w * 0.04, ly)], SEPIA, 1.6))
+
+    items: List[RawItem] = [
+        ("strokes", _tag_strokes(outline_strokes, "outline")),
+        ("poly", (sh, (0.16, 0.14, 0.12), 0.16, "multiply")),
+        ("poly", (corners, (0.96, 0.91, 0.78), 0.96, "multiply")),
+        ("poly", (seal_pts, CRIMSON, 0.94, "multiply")),
+    ]
+    if text_strokes:
+        items.append(("strokes", _tag_strokes(text_strokes, "text")))
     return _norm_items(items)
 
 
@@ -373,13 +426,21 @@ class StoryCanvas:
         self._seed_ctr += 17
         return self._seed_ctr
 
-    def _push_items(self, items: Sequence[RawItem], focus: Point, zoom: float = 1.0, speed_px: float = 520.0, hold_s: float = 0.0) -> None:
+    def _push_items(self, items: Sequence[Tuple[Any, ...]], focus: Point, zoom: float = 1.0, speed_px: float = 520.0, hold_s: float = 0.0) -> None:
         timed: List[Tuple[str, Any, float]] = []
-        for kind, payload in items:
+        for entry in items:
+            kind, payload = entry[0], entry[1]
+            role, speed_mult = _extract_item_role_and_speed(entry)
             if kind == "strokes":
-                dur = max(0.24, _strokes_total_px(payload) / speed_px)
+                eff_mult = speed_mult if (speed_mult is not None and speed_mult > 0.0) else _ROLE_SPEED_MULT.get(role or "", 1.0)
+                raw_dur = _strokes_total_px(payload) / (speed_px * eff_mult)
+                if role == "hatch":
+                    cap_s = 2.4 * (520.0 / speed_px)
+                    dur = max(0.12, (cap_s * raw_dur) / (cap_s + raw_dur))
+                else:
+                    dur = max(0.16, raw_dur)
             elif kind == "poly":
-                dur = 0.16
+                dur = _poly_item_duration(payload, poly_sec=0.16, hl_px_per_sec=max(400.0, speed_px * 1.5), speed_mult=speed_mult)
             else:
                 dur = 0.22
             timed.append((kind, payload, dur))

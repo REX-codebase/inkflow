@@ -1442,6 +1442,146 @@ class TestInkFlowEngine(unittest.TestCase):
             f"20 diagonal strokes ({ms_diag:.3f} ms/f) exceeded 1.5x of horizontal ({ms_horiz:.3f} ms/f)",
         )
 
+    def test_directional_poly_brush_sweep_nib_and_parity(self):
+        from inkflow import HL_YELLOW, TEAL
+
+        W, H = 480, 280
+        _, paper = create_notebook_paper_surface(W, H, ruled=True, seed=13)
+        rect_pts = [(80.0, 60.0), (380.0, 60.0), (380.0, 220.0), (80.0, 220.0)]
+
+        # 1. Animated colored multiply poly: mid-progress shows directional sweep + nib + parity
+        poly_item = {"pts": rect_pts, "mode": "multiply", "color": HL_YELLOW, "alpha": 0.75}
+        sched = schedule_sequential([("poly", poly_item, 1.0)], t_start=0.0, t_end=1.0, gap=0.0)
+        sc_cairo = IncrementalWhiteboardScene(paper, sched, W=W, H=H, backend="cairo")
+        sc_native = IncrementalWhiteboardScene(paper, sched, W=W, H=H, backend="native")
+
+        fc_mid, draw_c = sc_cairo.render_frame(0.45)
+        fn_mid, draw_n = sc_native.render_frame(0.45)
+        self.assertTrue(draw_c, "Cairo backend must report is_drawing=True during animated poly sweep")
+        self.assertTrue(draw_n, "Native backend must report is_drawing=True during animated poly sweep")
+
+        # Directional partial fill check: top-left interior is painted while bottom-right corner is untouched paper
+        for name, frame in (("cairo", fc_mid), ("native", fn_mid)):
+            tl_diff = np.abs(frame[85:105, 100:125, :3].astype(np.float32) - paper[85:105, 100:125, :3].astype(np.float32)).mean()
+            br_diff = np.abs(frame[195:215, 345:370, :3].astype(np.float32) - paper[195:215, 345:370, :3].astype(np.float32)).mean()
+            self.assertGreater(tl_diff, 8.0, f"{name}: top-left of sweeping poly should be painted at norm_t=0.45")
+            self.assertLess(br_diff, 1.0, f"{name}: bottom-right of sweeping poly should still be unpainted at norm_t=0.45")
+
+        # Mid-progress Native vs Cairo parity (including feathered edge + chisel nib)
+        mid_diff = np.abs(fc_mid[:, :, :3].astype(np.float32) - fn_mid[:, :, :3].astype(np.float32)).mean()
+        self.assertLess(mid_diff, 2.0, f"Mid-sweep Cairo vs Native diff too high: {mid_diff:.3f}")
+
+        # 2. animate=False on colored poly and default paper_copy: no fake brush nib, is_drawing=False
+        for mask_item in (
+            {"pts": rect_pts, "mode": "multiply", "color": TEAL, "alpha": 0.5, "animate": False},
+            {"pts": rect_pts, "mode": "paper_copy", "alpha": 1.0},
+        ):
+            m_sched = schedule_sequential([("poly", mask_item, 1.0)], t_start=0.0, t_end=1.0, gap=0.0)
+            for backend in ("cairo", "native"):
+                sc = IncrementalWhiteboardScene(paper, m_sched, W=W, H=H, backend=backend)
+                _, is_draw = sc.render_frame(0.5)
+                self.assertFalse(is_draw, f"{backend}: non-animated poly mask must not draw a nib")
+
+    def test_diagram_builders_outline_first_and_staged(self):
+        from inkflow import (
+            Camera25D,
+            PaperMap3D,
+            build_actor_items,
+            build_balance_scale_items,
+            build_sticky_note_items,
+            build_timeline_items,
+            build_wax_treaty_items,
+            cube_mesh,
+            polyhedron_items,
+        )
+
+        # 1. Polyhedron: optional non-animated paper_copy mask -> outlines -> multiply washes/shadow -> hatch
+        verts, faces = cube_mesh()
+        cube_it = polyhedron_items(verts, faces, Camera25D(cx=320, cy=240, scale=120))
+        first_outline = next(i for i, it in enumerate(cube_it) if it[0] == "strokes")
+        first_colored_wash = next(
+            i
+            for i, it in enumerate(cube_it)
+            if it[0] == "poly"
+            and any(p.get("mode") != "paper_copy" for p in ([it[1]] if isinstance(it[1], dict) else it[1]))
+        )
+        self.assertLess(first_outline, first_colored_wash, "Cube outlines must precede colored washes/shadows")
+        # Occlusion mask must have animate=False
+        occ_items = [
+            p
+            for it in cube_it
+            if it[0] == "poly"
+            for p in ([it[1]] if isinstance(it[1], dict) else it[1])
+            if p.get("mode") == "paper_copy"
+        ]
+        self.assertTrue(occ_items and all(p.get("animate") is False for p in occ_items))
+        self.assertEqual(cube_it[-1][0], "strokes")
+        self.assertEqual(cube_it[-1][1][0].get("role"), "hatch")
+
+        # 2. Sticky note, actor, timeline, balance scale, wax treaty, PaperMap3D
+        builders = {
+            "sticky_note": build_sticky_note_items("Check this note!", 300, 300),
+            "actor": build_actor_items("eureka", cx=400, cy=400, speech="Aha!", prop="crown"),
+            "timeline": build_timeline_items([("1969", "Moon"), ("2026", "Mars")]),
+            "balance_scale": build_balance_scale_items("Speed", "Quality"),
+            "wax_treaty": build_wax_treaty_items("Treaty", "Article I"),
+            "papermap": PaperMap3D("india", cx=600, cy=400, scale=220).build_items(),
+        }
+        for name, items in builders.items():
+            self.assertEqual(items[0][0], "strokes", f"{name}: must start with structural outline strokes")
+            poly_indices = [i for i, (k, _) in enumerate(items) if k == "poly"]
+            stroke_indices = [i for i, (k, _) in enumerate(items) if k == "strokes"]
+            self.assertTrue(poly_indices, f"{name}: expected at least one wash poly")
+            self.assertGreaterEqual(len(stroke_indices), 2, f"{name}: strokes should be split into multiple stages")
+            self.assertLess(stroke_indices[0], poly_indices[0], f"{name}: outlines must precede washes")
+            for idx in poly_indices:
+                pl = items[idx][1]
+                plist = [pl] if isinstance(pl, dict) else pl
+                for p in plist:
+                    self.assertEqual(p.get("mode"), "multiply", f"{name}: late-drawn wash must use multiply mode")
+
+    def test_schedule_by_speed_roles_area_wash_and_cube_hatch_share(self):
+        from inkflow import Camera25D, cube_mesh, polyhedron_items, schedule_by_speed
+
+        # 1. Cube hatching share must be under 35% of total duration across scales
+        verts, faces = cube_mesh()
+        for scale in (68, 120, 220):
+            items = polyhedron_items(verts, faces, Camera25D(cx=640, cy=360, scale=scale))
+            sched, total_s = schedule_by_speed(items)
+            self.assertGreater(total_s, 0.0)
+            hatch_span = sum(
+                (t1 - t0)
+                for (k, p, t0, t1) in sched
+                if k == "strokes" and p and isinstance(p[0], dict) and p[0].get("role") == "hatch"
+            )
+            total_span = sum((t1 - t0) for (_, _, t0, t1) in sched)
+            hatch_share = hatch_span / max(1e-9, total_span)
+            self.assertLess(
+                hatch_share,
+                0.35,
+                f"Cube (scale={scale}) hatch share {hatch_share:.3f} must be < 0.35",
+            )
+
+        # 2. Wash duration scales with polygon area, and animate=False takes minimal time
+        small_poly = {"pts": [(0, 0), (40, 0), (40, 40), (0, 40)], "mode": "multiply", "color": (1, 1, 0), "alpha": 0.5}
+        large_poly = {"pts": [(0, 0), (300, 0), (300, 200), (0, 200)], "mode": "multiply", "color": (1, 1, 0), "alpha": 0.5}
+        mask_poly = {"pts": [(0, 0), (300, 0), (300, 200), (0, 200)], "mode": "paper_copy", "alpha": 1.0, "animate": False}
+        _, d_small = schedule_by_speed([("poly", small_poly)])
+        _, d_large = schedule_by_speed([("poly", large_poly)])
+        _, d_mask = schedule_by_speed([("poly", mask_poly)])
+        self.assertGreater(d_large, d_small * 2.0)
+        self.assertLess(d_mask, d_small)
+
+        # 3. Backward compatibility: 2-tuple, 3-tuple weight, 3-tuple meta, 4-tuple meta
+        s = [{"pts": [(0.0, 0.0), (500.0, 0.0)], "color": (0.1, 0.1, 0.1), "width": 2.0}]
+        _, d_2 = schedule_by_speed([("strokes", s)])
+        _, d_3w = schedule_by_speed([("strokes", s, 1.5)])
+        _, d_3m = schedule_by_speed([("strokes", s, {"role": "hatch"})])
+        _, d_4m = schedule_by_speed([("strokes", s, 1.5, {"speed_mult": 3.5})])
+        self.assertAlmostEqual(d_2, d_3w, places=4)
+        self.assertLess(d_3m, d_2 * 0.4)
+        self.assertLess(d_4m, d_2 * 0.4)
+
 
 if __name__ == "__main__":
     unittest.main()

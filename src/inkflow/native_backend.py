@@ -267,8 +267,13 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_uint32,
         ctypes.c_uint32,
         ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
         _U64_P,
         ctypes.c_int32,
+        _F32_P,
+        _F32_P,
+        _I32_P,
     ]
     lib.inkflow_fill_polygon_mask.restype = None
 
@@ -484,7 +489,7 @@ class PackedPolyBatch:
 
     def __init__(self, payload: Any) -> None:
         raw_list = [payload] if isinstance(payload, dict) else list(payload)
-        self.polys: List[Tuple[np.ndarray, np.ndarray, int, int, int]] = []
+        self.polys: List[Tuple[np.ndarray, np.ndarray, int, int, int, bool, float, float, Color]] = []
         for item in raw_list:
             pts = item.get("pts", [])
             if len(pts) < 3:
@@ -493,11 +498,16 @@ class PackedPolyBatch:
             ys = np.ascontiguousarray([float(p[1]) for p in pts], dtype=np.float32)
             mode_val = item.get("mode", "alpha_over")
             mode_int = mode_val if isinstance(mode_val, int) else _POLY_MODES.get(str(mode_val), 2)
-            col = item.get("color", (0.0, 0.0, 0.0))
+            col_raw = item.get("color", (0.0, 0.0, 0.0))
+            col: Color = (float(col_raw[0]), float(col_raw[1]), float(col_raw[2]))
             alpha_f = float(item.get("alpha", 1.0))
             alpha_u8 = max(0, min(255, int(round(alpha_f * 255.0))))
             rgba = _color_to_rgba_u32(col, alpha_u8)
-            self.polys.append((xs, ys, len(pts), int(mode_int), rgba))
+            animate = bool(item.get("animate", int(mode_int) != 0))
+            angle_deg = float(item.get("sweep_angle", 22.0))
+            rad = math.radians(angle_deg)
+            ux, uy = math.cos(rad), math.sin(rad)
+            self.polys.append((xs, ys, len(pts), int(mode_int), rgba, animate, ux, uy, col))
 
 
 class _NibSprite:
@@ -791,24 +801,43 @@ class NativeWhiteboardScene:
             n_poly = len(packed.polys)
             if n_poly == 0 or p <= 0.0:
                 return (None, None)
+            active_tip: Optional[Tuple[float, float, Color]] = None
             if n_poly == 1:
-                xs, ys, nv, mode_int, rgba = packed.polys[0]
+                xs, ys, nv, mode_int, rgba, animate, ux, uy, col = packed.polys[0]
+                want_tip = animate and p < 1.0
+                eff_p = float(p) if animate else 1.0
                 self._lib.inkflow_fill_polygon_mask(
                     dst_ptr, self._paper_origin_ptr, self.W, self.H,
                     xs.ctypes.data_as(_F32_P), ys.ctypes.data_as(_F32_P),
-                    nv, mode_int, rgba, float(p), self._dirty_ptr, self._num_dirty_words,
+                    nv, mode_int, rgba, eff_p, float(ux), float(uy),
+                    self._dirty_ptr, self._num_dirty_words,
+                    ctypes.byref(self._out_tx) if want_tip else None,
+                    ctypes.byref(self._out_ty) if want_tip else None,
+                    ctypes.byref(self._out_has) if want_tip else None,
                 )
+                if want_tip and self._out_has.value:
+                    active_tip = (self._out_tx.value, self._out_ty.value, col)
             else:
                 scaled = p * n_poly
-                for k, (xs, ys, nv, mode_int, rgba) in enumerate(packed.polys):
+                for k, (xs, ys, nv, mode_int, rgba, animate, ux, uy, col) in enumerate(packed.polys):
                     lp = max(0.0, min(1.0, scaled - k))
                     if lp <= 0.001:
                         break
+                    want_tip = animate and lp < 1.0
+                    eff_lp = float(lp) if animate else 1.0
                     self._lib.inkflow_fill_polygon_mask(
                         dst_ptr, self._paper_origin_ptr, self.W, self.H,
                         xs.ctypes.data_as(_F32_P), ys.ctypes.data_as(_F32_P),
-                        nv, mode_int, rgba, float(lp), self._dirty_ptr, self._num_dirty_words,
+                        nv, mode_int, rgba, eff_lp, float(ux), float(uy),
+                        self._dirty_ptr, self._num_dirty_words,
+                        ctypes.byref(self._out_tx) if want_tip else None,
+                        ctypes.byref(self._out_ty) if want_tip else None,
+                        ctypes.byref(self._out_has) if want_tip else None,
                     )
+                    if want_tip and self._out_has.value:
+                        active_tip = (self._out_tx.value, self._out_ty.value, col)
+            if active_tip is not None:
+                return ("hl", active_tip)
             return (None, None)
 
         if kind == "art":
@@ -874,7 +903,7 @@ class NativeWhiteboardScene:
         elif kind == "poly":
             n_poly = len(packed.polys)
             for k in range(self._active_sub_baked, n_poly):
-                xs, ys, nv, mode_int, rgba = packed.polys[k]
+                xs, ys, nv, mode_int, rgba, _animate, ux, uy, _col = packed.polys[k]
                 self._lib.inkflow_fill_polygon_mask(
                     self._baked_ptr,
                     self._paper_origin_ptr,
@@ -886,8 +915,13 @@ class NativeWhiteboardScene:
                     mode_int,
                     rgba,
                     1.0,
+                    float(ux),
+                    float(uy),
                     self._dirty_ptr,
                     self._num_dirty_words,
+                    None,
+                    None,
+                    None,
                 )
         else:
             self._draw_packed_item(self._baked_ptr, idx, 1.0)
@@ -953,7 +987,7 @@ class NativeWhiteboardScene:
                             lp = max(0.0, min(1.0, scaled - done_count)) if done_count < n_poly else 0.0
                         if done_count > self._active_sub_baked:
                             for k in range(self._active_sub_baked, done_count):
-                                xs, ys, nv, mode_int, rgba = packed.polys[k]
+                                xs, ys, nv, mode_int, rgba, _animate, ux, uy, _col = packed.polys[k]
                                 self._lib.inkflow_fill_polygon_mask(
                                     self._baked_ptr,
                                     self._paper_origin_ptr,
@@ -965,8 +999,13 @@ class NativeWhiteboardScene:
                                     mode_int,
                                     rgba,
                                     1.0,
+                                    float(ux),
+                                    float(uy),
                                     self._dirty_ptr,
                                     self._num_dirty_words,
+                                    None,
+                                    None,
+                                    None,
                                 )
                             self._active_sub_baked = done_count
                         active_done = done_count
@@ -1003,7 +1042,9 @@ class NativeWhiteboardScene:
             elif active_kind == "poly":
                 if active_has_partial:
                     packed = self._packed[self._baked_up_to]
-                    xs, ys, nv, mode_int, rgba = packed.polys[active_done]
+                    xs, ys, nv, mode_int, rgba, animate, ux, uy, col = packed.polys[active_done]
+                    want_tip = animate and active_poly_lp < 1.0
+                    eff_lp = float(active_poly_lp) if animate else 1.0
                     self._lib.inkflow_fill_polygon_mask(
                         self._frame_ptr,
                         self._paper_origin_ptr,
@@ -1014,10 +1055,18 @@ class NativeWhiteboardScene:
                         nv,
                         mode_int,
                         rgba,
-                        float(active_poly_lp),
+                        eff_lp,
+                        float(ux),
+                        float(uy),
                         self._dirty_ptr,
                         self._num_dirty_words,
+                        ctypes.byref(self._out_tx) if want_tip else None,
+                        ctypes.byref(self._out_ty) if want_tip else None,
+                        ctypes.byref(self._out_has) if want_tip else None,
                     )
+                    if want_tip and self._out_has.value:
+                        tool = "hl"
+                        tip = (self._out_tx.value, self._out_ty.value, col)
             else:
                 tool, tip = self._draw_packed_item(self._frame_ptr, self._baked_up_to, active_p)
 
