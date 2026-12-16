@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from ._ffmpeg import build_ffmpeg_command, validate_local_input_path, validate_local_output_path
+from ._mp4_stream import stream_bgra_to_mp4
 from .doodles import (
     build_circle_loop_strokes,
     build_curly_brace_strokes,
@@ -974,11 +975,15 @@ class WebpageCanvas:
             out_frame[pad_top + solid_row : self.height, :, :] = active_pad[solid_row : self.pad_h]
         return out_frame
 
-    def iter_frames(self, fps: int = 30, hold_end_s: float = 0.9, speed: float = 1.0) -> Iterator[np.ndarray]:
-        """Yield ``(height, width, 4)`` uint8 BGRA frames with target tracking, zoom, and screen shake."""
+    def _iter_compiled_frames(
+        self,
+        tl: Dict[str, Any],
+        fps: int,
+        hold_end_s: float,
+        speed: float,
+    ) -> Iterator[np.ndarray]:
         if speed <= 0.0:
             raise ValueError(f"speed must be > 0, got {speed}")
-        tl = self._compile_timeline()
         total_dur = tl["total_dur"]
         eff_dur = total_dur / speed
         n_draw = max(2, int(round(fps * eff_dur)))
@@ -1044,6 +1049,13 @@ class WebpageCanvas:
                 last_frame = last_frame.copy()
             for _ in range(n_hold):
                 yield last_frame
+
+    def iter_frames(self, fps: int = 30, hold_end_s: float = 0.9, speed: float = 1.0) -> Iterator[np.ndarray]:
+        """Yield ``(height, width, 4)`` uint8 BGRA frames with target tracking, zoom, and screen shake."""
+        if speed <= 0.0:
+            raise ValueError(f"speed must be > 0, got {speed}")
+        tl = self._compile_timeline()
+        return self._iter_compiled_frames(tl, fps=fps, hold_end_s=hold_end_s, speed=speed)
 
     def render_png(self, out_path: Union[str, Path], norm_t: float = 1.0) -> Path:
         """Render a single keyframe at ``norm_t`` in [0, 1] directly to PNG."""
@@ -1149,17 +1161,10 @@ class WebpageCanvas:
                 output_path=out,
                 allow_pipe=True,
             )
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            assert proc.stdin is not None
-            for frame in self.iter_frames(fps=fps, hold_end_s=hold_end_s, speed=speed):
-                proc.stdin.write(np.ascontiguousarray(frame).tobytes())
-            proc.stdin.close()
-            stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-            if proc.stderr:
-                proc.stderr.close()
-            rc = proc.wait()
-            if rc != 0:
-                raise RuntimeError(f"ffmpeg exited with code {rc}: {stderr}")
+            stream_bgra_to_mp4(
+                cmd,
+                self._iter_compiled_frames(tl, fps=fps, hold_end_s=hold_end_s, speed=speed),
+            )
         return out
 
     def _render_keyframe_bgra(self, norm_t: float = 1.0) -> np.ndarray:

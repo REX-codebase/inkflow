@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple, Union
 
 import cairo
 import cv2
 import numpy as np
 
 from ._ffmpeg import build_ffmpeg_command
+from ._mp4_stream import stream_bgra_to_mp4
 from .geometry import stroke_length
 from .native_backend import NativeWhiteboardScene, native_available
 from .surface import (
@@ -407,20 +408,17 @@ class IncrementalWhiteboardScene:
         out.parent.mkdir(parents=True, exist_ok=True)
         self.reset()
 
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        assert proc.stdin is not None
-        last_bytes = b""
-        for i in range(n_draw):
-            t = i / (n_draw - 1)
-            oy = offset_y_fn(t) if offset_y_fn is not None else 0.0
-            bgra, _ = self.render_frame(t, offset_y=oy)
-            last_bytes = np.ascontiguousarray(bgra).tobytes()
-            proc.stdin.write(last_bytes)
-        for _ in range(n_hold):
-            proc.stdin.write(last_bytes)
-        proc.stdin.close()
-        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        rc = proc.wait()
-        if rc != 0:
-            raise RuntimeError(f"ffmpeg exited with code {rc}: {stderr}")
+        def _iter_frames() -> Iterator[np.ndarray]:
+            last_frame: Optional[np.ndarray] = None
+            for i in range(n_draw):
+                t = i / (n_draw - 1)
+                oy = offset_y_fn(t) if offset_y_fn is not None else 0.0
+                bgra, _ = self.render_frame(t, offset_y=oy)
+                last_frame = bgra
+                yield bgra
+            assert last_frame is not None
+            for _ in range(n_hold):
+                yield last_frame
+
+        stream_bgra_to_mp4(cmd, _iter_frames())
         return out
