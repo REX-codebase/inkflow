@@ -1442,6 +1442,201 @@ class TestInkFlowEngine(unittest.TestCase):
             f"20 diagonal strokes ({ms_diag:.3f} ms/f) exceeded 1.5x of horizontal ({ms_horiz:.3f} ms/f)",
         )
 
+    def test_packed_stroke_batch_vectorized_parity_and_edge_cases(self):
+        import math
+        from inkflow.native_backend import (
+            NativeWhiteboardScene,
+            PackedStrokeBatch,
+            _color_to_rgba_u32,
+            create_notebook_paper_native,
+            native_available,
+        )
+
+        def scalar_reference_pack(strokes):
+            xs, ys, rs, plens = [], [], [], []
+            offs = [0]
+            rgbas, slens, colors = [], [], []
+            for s in strokes:
+                if isinstance(s, dict):
+                    pts = s["pts"]
+                    col = s.get("color", INK)
+                    bw = float(s.get("width", 2.4))
+                else:
+                    pts = s
+                    col = INK
+                    bw = 2.4
+                n = len(pts)
+                if n < 2:
+                    continue
+                seg_lens = []
+                acc = 0.0
+                local_plen = [0.0]
+                for i in range(n - 1):
+                    dx = float(pts[i + 1][0]) - float(pts[i][0])
+                    dy = float(pts[i + 1][1]) - float(pts[i][1])
+                    seg = math.hypot(dx, dy)
+                    seg_lens.append(seg)
+                    acc += seg
+                    local_plen.append(acc)
+                eff_len = max(1.0, acc)
+                seg_r = []
+                for i in range(n - 1):
+                    seg = seg_lens[i]
+                    dy = float(pts[i + 1][1]) - float(pts[i][1])
+                    t_along = (local_plen[i] + seg * 0.5) / eff_len
+                    t_c = min(1.0, max(0.05, t_along))
+                    w = bw * (0.68 + 0.42 * (math.sin(t_c * math.pi) ** 0.35)) * (
+                        1.0 + 0.32 * max(0.0, dy / (seg + 1e-5))
+                    )
+                    seg_r.append(0.5 * w)
+                for i in range(n):
+                    xs.append(float(pts[i][0]))
+                    ys.append(float(pts[i][1]))
+                    plens.append(local_plen[i])
+                    if i == 0:
+                        rs.append(seg_r[0])
+                    elif i == n - 1:
+                        rs.append(seg_r[-1])
+                    else:
+                        rs.append(0.5 * (seg_r[i - 1] + seg_r[i]))
+                offs.append(len(xs))
+                rgbas.append(_color_to_rgba_u32(col, 242))
+                slens.append(eff_len)
+                colors.append(col)
+
+            stroke_len = np.ascontiguousarray(slens, dtype=np.float32)
+            num_strokes = len(slens)
+            cum = np.empty(num_strokes + 1, dtype=np.float32)
+            cum[0] = np.float32(0.0)
+            acc_f32 = np.float32(0.0)
+            one_f32 = np.float32(1.0)
+            for idx in range(num_strokes):
+                sl = stroke_len[idx]
+                acc_f32 = np.float32(acc_f32 + (sl if sl > one_f32 else one_f32))
+                cum[idx + 1] = acc_f32
+
+            return {
+                "pts_x": np.ascontiguousarray(xs, dtype=np.float32),
+                "pts_y": np.ascontiguousarray(ys, dtype=np.float32),
+                "pts_r": np.ascontiguousarray(rs, dtype=np.float32),
+                "prefix_len": np.ascontiguousarray(plens, dtype=np.float32),
+                "stroke_off": np.ascontiguousarray(offs, dtype=np.uint32),
+                "stroke_rgba": np.ascontiguousarray(rgbas, dtype=np.uint32),
+                "stroke_len": stroke_len,
+                "stroke_cum_len": cum,
+                "total_len": float(acc_f32),
+                "num_strokes": num_strokes,
+                "colors": colors,
+            }
+
+        def assert_batch_matches(strokes, label):
+            batch = PackedStrokeBatch(strokes)
+            ref = scalar_reference_pack(strokes)
+            self.assertEqual(batch.num_strokes, ref["num_strokes"], msg=label)
+            self.assertEqual(batch.colors, ref["colors"], msg=label)
+            self.assertAlmostEqual(batch.total_len, ref["total_len"], delta=1e-4, msg=label)
+
+            for name in ("pts_x", "pts_y", "pts_r", "prefix_len", "stroke_len", "stroke_cum_len"):
+                arr = getattr(batch, name)
+                expected = ref[name]
+                self.assertEqual(arr.dtype, np.float32, msg=f"{label}:{name} dtype")
+                self.assertEqual(arr.shape, expected.shape, msg=f"{label}:{name} shape")
+                self.assertTrue(arr.flags["C_CONTIGUOUS"], msg=f"{label}:{name} contiguous")
+                np.testing.assert_allclose(arr, expected, rtol=1e-6, atol=1e-6, err_msg=f"{label}:{name}")
+
+            for name in ("stroke_off", "stroke_rgba"):
+                arr = getattr(batch, name)
+                expected = ref[name]
+                self.assertEqual(arr.dtype, np.uint32, msg=f"{label}:{name} dtype")
+                self.assertEqual(arr.shape, expected.shape, msg=f"{label}:{name} shape")
+                self.assertTrue(arr.flags["C_CONTIGUOUS"], msg=f"{label}:{name} contiguous")
+                np.testing.assert_array_equal(arr, expected, err_msg=f"{label}:{name}")
+
+        # 1. Empty and all-degenerate (< 2 vertices) batches
+        assert_batch_matches([], "empty")
+        assert_batch_matches(
+            [[], [(1.0, 2.0)], {"pts": []}, {"pts": [(3.0, 4.0)], "color": CRIMSON, "width": 4.0}],
+            "all_degenerate",
+        )
+
+        # 2. Single two-vertex stroke & zero-length strokes (eff_len clamped to 1.0)
+        assert_batch_matches([[(10.0, 20.0), (40.0, 60.0)]], "single_two_vertex")
+        assert_batch_matches(
+            [
+                [(5.0, 5.0), (5.0, 5.0)],
+                {"pts": [(12.0, 18.0), (12.0, 18.0), (12.0, 18.0)], "color": ROYAL, "width": 3.2},
+            ],
+            "zero_length_clamped",
+        )
+
+        # 3. Mixed dicts, defaults, raw sequences, NumPy arrays, degenerate entries, handwriting & MathJax
+        hw = build_handwriting_strokes("Vectorized packing!", x=20, y=60, size=24, color=INK)
+        mj, _, _ = build_mathjax_strokes(r"\frac{\alpha + \beta}{\sqrt{2}} = \gamma", x=20, y=130, size=24, color=TEAL)
+        mixed = [
+            [],
+            [(0.0, 0.0)],
+            [(10, 20), (30, 15)],
+            ((50.0, 10.0), (60.0, 40.0), (80.0, 25.0), (95.0, 55.0)),
+            np.array([[100.0, 20.0], [110.0, 50.0], [130.0, 45.0]], dtype=np.float32),
+            {"pts": [(5.0, 5.0), (5.0, 5.0)]},
+            {"pts": [(15.0, 10.0), (25.0, 40.0)], "color": CRIMSON},
+            {"pts": [(40.0, 80.0), (50.0, 60.0), (70.0, 90.0)], "width": 4.2},
+            *hw,
+            *mj,
+        ]
+        assert_batch_matches(mixed, "mixed_batch")
+
+        # 4. End-to-end native scene rendering with mixed & empty stroke batches
+        if native_available():
+            paper = create_notebook_paper_native(320, 200, ruled=False, seed=7)
+            sched = schedule_sequential([
+                ("strokes", [], 0.2),
+                ("strokes", [{"pts": [(1.0, 1.0)]}], 0.2),
+                ("strokes", mixed, 1.0),
+            ])
+            scene = NativeWhiteboardScene(paper, sched, W=320, H=200)
+            mid_frame, _ = scene.render_frame(0.5)
+            mid = mid_frame.copy()
+            end, _ = scene.render_frame(1.0)
+            self.assertFalse(np.array_equal(paper, mid))
+            self.assertFalse(np.array_equal(mid, end))
+
+    def test_packed_stroke_batch_no_per_vertex_python_loops(self):
+        import ast
+        import inspect
+        import textwrap
+        from unittest import mock
+        import inkflow.native_backend as nb
+
+        # 1. Static check: PackedStrokeBatch.__init__ must not contain nested loops
+        src = textwrap.dedent(inspect.getsource(nb.PackedStrokeBatch.__init__))
+        tree = ast.parse(src)
+        func = tree.body[0]
+
+        def has_nested_loop(node, in_loop=False):
+            for child in ast.iter_child_nodes(node):
+                is_loop = isinstance(child, (ast.For, ast.AsyncFor, ast.While))
+                if is_loop and in_loop:
+                    return True
+                if has_nested_loop(child, in_loop or is_loop):
+                    return True
+            return False
+
+        self.assertFalse(
+            has_nested_loop(func),
+            "PackedStrokeBatch.__init__ must not contain nested per-vertex Python loops",
+        )
+
+        # 2. Runtime check: scalar math.hypot / math.sin must not be invoked during packing
+        strokes = build_handwriting_strokes("No scalar loops here!", x=20, y=60, size=24, color=INK)
+        with (
+            mock.patch.object(nb.math, "hypot", side_effect=AssertionError("scalar math.hypot called")),
+            mock.patch.object(nb.math, "sin", side_effect=AssertionError("scalar math.sin called")),
+        ):
+            batch = nb.PackedStrokeBatch(strokes)
+            self.assertGreater(batch.num_strokes, 0)
+            self.assertGreater(batch.total_len, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
