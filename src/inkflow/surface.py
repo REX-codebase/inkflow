@@ -15,6 +15,46 @@ from .geometry import _hash_noise, stroke_length
 Color = Tuple[float, float, float]
 Point = Tuple[float, float]
 
+MAX_NIB_TILT = 0.24
+_NIB_TANGENT_LOOKBACK_PX = 18.0
+
+
+def _clamp_nib_pose(tilt: float, lift: float) -> Tuple[float, float]:
+    t = 0.0 if not math.isfinite(tilt) else max(-MAX_NIB_TILT, min(MAX_NIB_TILT, float(tilt)))
+    l = 0.0 if not math.isfinite(lift) else max(0.0, min(1.0, float(lift)))
+    return t, l
+
+
+def _tilt_from_tangent(dx: float, dy: float) -> float:
+    if not (math.isfinite(dx) and math.isfinite(dy)):
+        return 0.0
+    dist = math.hypot(dx, dy)
+    if dist < 1e-5:
+        return 0.0
+    ux = dx / dist
+    uy = dy / dist
+    raw = 0.18 * uy - 0.14 * ux
+    return max(-MAX_NIB_TILT, min(MAX_NIB_TILT, raw))
+
+
+def _sample_polyline_point_at(pts: Sequence[Point], target_s: float, offset_y: float = 0.0) -> Point:
+    if not pts:
+        return (0.0, -offset_y)
+    if target_s <= 0.0 or len(pts) < 2:
+        return (pts[0][0], pts[0][1] - offset_y)
+    acc = 0.0
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i][0], pts[i][1] - offset_y
+        x1, y1 = pts[i + 1][0], pts[i + 1][1] - offset_y
+        seg = math.hypot(x1 - x0, y1 - y0)
+        if seg < 1e-5:
+            continue
+        if acc + seg >= target_s:
+            frac = max(0.0, min(1.0, (target_s - acc) / seg))
+            return (x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac)
+        acc += seg
+    return (pts[-1][0], pts[-1][1] - offset_y)
+
 
 def create_notebook_paper_surface(
     W: int = 1920,
@@ -118,19 +158,28 @@ def draw_organic_highlighter_progressive(
     return None
 
 
-def draw_chisel_highlighter_nib(ctx: cairo.Context, x: float, y: float, color: Color = HL_YELLOW) -> None:
+def draw_chisel_highlighter_nib(
+    ctx: cairo.Context,
+    x: float,
+    y: float,
+    color: Color = HL_YELLOW,
+    tilt: float = 0.0,
+    lift: float = 0.0,
+) -> None:
     """Render an angled chisel-tip highlighter marker with soft drop shadow."""
+    t, l = _clamp_nib_pose(tilt, lift)
     ctx.save()
     ctx.translate(x, y)
     ctx.save()
-    ctx.translate(14, 18)
-    ctx.rotate(-0.62)
-    ctx.set_source_rgba(0.10, 0.08, 0.06, 0.14)
+    ctx.translate(14.0 + 10.0 * l, 18.0 + 14.0 * l)
+    ctx.rotate(-0.62 + t)
+    ctx.set_source_rgba(0.10, 0.08, 0.06, 0.14 * (1.0 - 0.55 * l))
     ctx.rectangle(0, -14, 175, 28)
     ctx.fill()
     ctx.restore()
 
-    ctx.rotate(-0.68)
+    ctx.translate(-4.0 * l, -16.0 * l)
+    ctx.rotate(-0.68 + t)
     r, g, b = color
     ctx.set_source_rgb(r * 0.92, g * 0.92, b * 0.92)
     ctx.move_to(-4, -10)
@@ -353,18 +402,13 @@ def _normalize_stroke(s: Any, default_color: Color = INK, default_width: float =
     return s, default_color, default_width
 
 
-def draw_brush_strokes_progressive(
+def _draw_brush_strokes_progressive_with_tilt(
     ctx: cairo.Context,
     strokes: Sequence[Any],
     progress: float,
     offset_y: float = 0.0,
-) -> Optional[Tuple[float, float, Color]]:
-    """Draw calligraphic variable-pressure strokes up to ``progress`` in [0, 1].
-
-    Clips to the active strokes' tight bounding box and composites via a single
-    opaque Cairo group painted at 0.95 alpha so adjacent round-cap segments never
-    create darker overlap dots at joints while keeping 1080p rendering fast.
-    """
+) -> Optional[Tuple[float, float, Color, float]]:
+    """Internal helper returning ``(tip_x, tip_y, color, tilt)`` for active strokes."""
     if progress <= 0.0 or not strokes:
         return None
     norm = [_normalize_stroke(s) for s in strokes]
@@ -400,7 +444,8 @@ def draw_brush_strokes_progressive(
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
     ctx.set_line_join(cairo.LINE_JOIN_ROUND)
 
-    acc, active_tip = 0.0, None
+    acc = 0.0
+    active_tip: Optional[Tuple[float, float, Color, float]] = None
     for (pts, color, base_width), slen in zip(norm, lengths):
         if acc >= target_len:
             break
@@ -439,7 +484,15 @@ def draw_brush_strokes_progressive(
             if done:
                 break
         if is_partial:
-            active_tip = (tip_x, tip_y, color)
+            s_tip = min(draw_limit, cur)
+            if s_tip < 1e-5:
+                tilt = 0.0
+            else:
+                back_x, back_y = _sample_polyline_point_at(
+                    pts, max(0.0, s_tip - _NIB_TANGENT_LOOKBACK_PX), offset_y=offset_y
+                )
+                tilt = _tilt_from_tangent(tip_x - back_x, tip_y - back_y)
+            active_tip = (tip_x, tip_y, color, tilt)
             break
         acc += slen
 
@@ -449,14 +502,40 @@ def draw_brush_strokes_progressive(
     return active_tip
 
 
-def draw_fountain_pen_nib(ctx: cairo.Context, x: float, y: float, color: Color = INK) -> None:
+def draw_brush_strokes_progressive(
+    ctx: cairo.Context,
+    strokes: Sequence[Any],
+    progress: float,
+    offset_y: float = 0.0,
+) -> Optional[Tuple[float, float, Color]]:
+    """Draw calligraphic variable-pressure strokes up to ``progress`` in [0, 1].
+
+    Clips to the active strokes' tight bounding box and composites via a single
+    opaque Cairo group painted at 0.95 alpha so adjacent round-cap segments never
+    create darker overlap dots at joints while keeping 1080p rendering fast.
+    """
+    res = _draw_brush_strokes_progressive_with_tilt(ctx, strokes, progress, offset_y=offset_y)
+    if res is None:
+        return None
+    return (res[0], res[1], res[2])
+
+
+def draw_fountain_pen_nib(
+    ctx: cairo.Context,
+    x: float,
+    y: float,
+    color: Color = INK,
+    tilt: float = 0.0,
+    lift: float = 0.0,
+) -> None:
     """Render a shaded metallic fountain pen nib and colored barrel with drop shadow."""
+    t, l = _clamp_nib_pose(tilt, lift)
     ctx.save()
     ctx.translate(x, y)
     ctx.save()
-    ctx.translate(12, 18)
-    ctx.rotate(-0.66)
-    ctx.set_source_rgba(0.10, 0.08, 0.06, 0.16)
+    ctx.translate(12.0 + 10.0 * l, 18.0 + 14.0 * l)
+    ctx.rotate(-0.66 + t)
+    ctx.set_source_rgba(0.10, 0.08, 0.06, 0.16 * (1.0 - 0.55 * l))
     ctx.move_to(0, 0)
     ctx.line_to(48, -11)
     ctx.line_to(185, -13)
@@ -466,7 +545,8 @@ def draw_fountain_pen_nib(ctx: cairo.Context, x: float, y: float, color: Color =
     ctx.fill()
     ctx.restore()
 
-    ctx.rotate(-0.72)
+    ctx.translate(-4.0 * l, -16.0 * l)
+    ctx.rotate(-0.72 + t)
     grad_nib = cairo.LinearGradient(0, -10, 0, 10)
     grad_nib.add_color_stop_rgb(0.0, 0.90, 0.90, 0.88)
     grad_nib.add_color_stop_rgb(0.45, 0.68, 0.68, 0.65)

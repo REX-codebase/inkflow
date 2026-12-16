@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
@@ -12,9 +13,15 @@ import numpy as np
 
 from ._ffmpeg import build_ffmpeg_command
 from .geometry import stroke_length
-from .native_backend import NativeWhiteboardScene, native_available
+from .native_backend import (
+    NativeWhiteboardScene,
+    _compute_glide_pose,
+    _extract_item_anchors,
+    native_available,
+)
 from .surface import (
     TracedWatercolorArt,
+    _draw_brush_strokes_progressive_with_tilt,
     draw_brush_strokes_progressive,
     draw_chisel_highlighter_nib,
     draw_fountain_pen_nib,
@@ -165,6 +172,7 @@ class IncrementalWhiteboardScene:
         self.viewport_h = viewport_h
 
         self.items = list(scheduled_items)
+        self._item_anchors = [_extract_item_anchors(kind, payload) for kind, payload, _, _ in self.items]
         self._paper_origin = np.ascontiguousarray(paper_buf[: self.H, : self.W, :])
         self._paper_surf = cairo.ImageSurface.create_for_data(
             self._paper_origin, cairo.FORMAT_ARGB32, self.W, self.H, self.W * 4
@@ -209,7 +217,7 @@ class IncrementalWhiteboardScene:
 
     def _draw_item(self, ctx: cairo.Context, kind: str, payload: Any, p: float) -> Tuple[Optional[str], Any]:
         if kind == "strokes":
-            return ("pen", draw_brush_strokes_progressive(ctx, payload, p))
+            return ("pen", _draw_brush_strokes_progressive_with_tilt(ctx, payload, p))
         if kind == "hl":
             x0, y_mid, w, h, col, seed = payload
             return ("hl", draw_organic_highlighter_progressive(ctx, x0, y_mid, w, h, p, color=col, seed=seed))
@@ -282,10 +290,33 @@ class IncrementalWhiteboardScene:
                 tool, tip = self._draw_item(self.frame_ctx, kind, payload, p)
                 if tip is not None:
                     is_drawing = True
-                    if tool == "pen":
-                        draw_fountain_pen_nib(self.frame_ctx, tip[0], tip[1], color=tip[2])
-                    elif tool == "hl":
-                        draw_chisel_highlighter_nib(self.frame_ctx, tip[0], tip[1], color=tip[2])
+                    tx, ty, col = tip[0], tip[1], tip[2]
+                    tilt = tip[3] if len(tip) >= 4 else 0.0
+                    if math.isfinite(tx) and math.isfinite(ty):
+                        if tool == "pen":
+                            draw_fountain_pen_nib(self.frame_ctx, tx, ty, color=col, tilt=tilt, lift=0.0)
+                        elif tool == "hl":
+                            draw_chisel_highlighter_nib(self.frame_ctx, tx, ty, color=col, tilt=tilt, lift=0.0)
+            elif self._baked_up_to > 0:
+                prev_idx = self._baked_up_to - 1
+                prev_kind, _, _, prev_t1 = self.items[prev_idx]
+                if prev_kind != "poly" and kind != "poly":
+                    glide = _compute_glide_pose(
+                        self._item_anchors[prev_idx][1],
+                        self._item_anchors[self._baked_up_to][0],
+                        prev_t1,
+                        t0,
+                        norm_t,
+                    )
+                    if glide is not None:
+                        gx, gy, g_tool, g_col, g_tilt, g_lift = glide
+                        if math.isfinite(gx) and math.isfinite(gy):
+                            if g_tool == "pen":
+                                draw_fountain_pen_nib(self.frame_ctx, gx, gy, color=g_col, tilt=g_tilt, lift=g_lift)
+                            elif g_tool == "hl":
+                                draw_chisel_highlighter_nib(
+                                    self.frame_ctx, gx, gy, color=g_col, tilt=g_tilt, lift=g_lift
+                                )
 
         self.frame_surf.flush()
         if self.viewport_h is not None:
