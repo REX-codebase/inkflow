@@ -353,33 +353,155 @@ def _normalize_stroke(s: Any, default_color: Color = INK, default_width: float =
     return s, default_color, default_width
 
 
+def compute_wet_ink_shading(age: float) -> Tuple[float, float, float]:
+    """Return ``(sheen, alpha_mult, radius_mult)`` for a stroke drying age in [0, 1].
+
+    ``age >= 1.0`` represents fully dry ink ``(0.0, 1.0, 1.0)``; ``age == 0.0``
+    represents freshly deposited wet ink with subtle specular sheen, softer
+    initial opacity soak-in, and slightly narrower pre-capillary-spread width.
+    """
+    if age >= 1.0:
+        return (0.0, 1.0, 1.0)
+    w = 1.0 - max(0.0, float(age))
+    sheen = 0.18 * w * w
+    alpha_mult = 1.0 - 0.22 * w
+    radius_mult = 1.0 - 0.07 * w
+    return (sheen, alpha_mult, radius_mult)
+
+
+def _draw_single_stroke_segments(
+    ctx: cairo.Context,
+    pts: Sequence[Point],
+    color: Color,
+    base_width: float,
+    slen: float,
+    draw_limit: float,
+    offset_y: float,
+    sheen: float,
+    radius_mult: float,
+) -> Tuple[float, float]:
+    r, g, b = color
+    if sheen > 0.0:
+        r = r + sheen * (1.0 - r)
+        g = g + sheen * (1.0 - g)
+        b = b + sheen * (1.0 - b)
+    cur = 0.0
+    tip_x, tip_y = pts[0][0], pts[0][1] - offset_y
+    ctx.set_source_rgb(r, g, b)
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i][0], pts[i][1] - offset_y
+        x1, y1 = pts[i + 1][0], pts[i + 1][1] - offset_y
+        seg = math.hypot(x1 - x0, y1 - y0)
+        if seg < 1e-5:
+            continue
+        done = cur + seg > draw_limit
+        if done:
+            frac = max(0.0, (draw_limit - cur) / seg)
+            x1, y1 = x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac
+        tip_x, tip_y = x1, y1
+        t_along = (cur + seg * 0.5) / max(1.0, slen)
+        w = (
+            base_width
+            * (0.68 + 0.42 * (math.sin(min(1.0, max(0.05, t_along)) * math.pi) ** 0.35))
+            * (1.0 + 0.32 * max(0.0, (y1 - y0) / (seg + 1e-5)))
+        ) * radius_mult
+        ctx.set_line_width(w)
+        ctx.move_to(x0, y0)
+        ctx.line_to(x1, y1)
+        ctx.stroke()
+        cur += seg
+        if done:
+            break
+    return tip_x, tip_y
+
+
 def draw_brush_strokes_progressive(
     ctx: cairo.Context,
     strokes: Sequence[Any],
     progress: float,
     offset_y: float = 0.0,
+    age: float = 1.0,
+    stroke_ages: Optional[Sequence[float]] = None,
+    start_stroke: int = 0,
+    end_stroke: Optional[int] = None,
 ) -> Optional[Tuple[float, float, Color]]:
     """Draw calligraphic variable-pressure strokes up to ``progress`` in [0, 1].
 
-    Clips to the active strokes' tight bounding box and composites via a single
-    opaque Cairo group painted at 0.95 alpha so adjacent round-cap segments never
-    create darker overlap dots at joints while keeping 1080p rendering fast.
+    Clips to the active strokes' tight bounding box and composites via opaque
+    Cairo groups painted at age-modulated alpha (0.95 when dry, ``age=1.0``) so
+    adjacent round-cap segments never create darker overlap dots at joints while
+    keeping 1080p rendering fast.
     """
     if progress <= 0.0 or not strokes:
         return None
     norm = [_normalize_stroke(s) for s in strokes]
+    n_strokes = len(norm)
+    s0 = max(0, min(n_strokes, int(start_stroke)))
+    s1 = n_strokes if end_stroke is None else max(s0, min(n_strokes, int(end_stroke)))
+    if s0 >= s1:
+        return None
+
     lengths = [max(1.0, stroke_length(pts)) for pts, _, _ in norm]
     target_len = min(1.0, progress) * sum(lengths)
+
+    # Per-stroke varying ages path: tight-clipped group per stroke to match C11 per-stroke blending
+    if stroke_ages is not None:
+        acc = 0.0
+        active_tip = None
+        for idx, ((pts, color, base_width), slen) in enumerate(zip(norm, lengths)):
+            if acc >= target_len or idx >= s1:
+                break
+            if idx < s0:
+                acc += slen
+                continue
+            if len(pts) < 2:
+                acc += slen
+                continue
+            draw_limit = slen if (acc + slen <= target_len) else (target_len - acc)
+            is_partial = acc + slen > target_len
+            s_age = float(stroke_ages[idx]) if idx < len(stroke_ages) else float(age)
+            sheen, alpha_mult, radius_mult = compute_wet_ink_shading(s_age)
+
+            min_x = min_y = 1e9
+            max_x = max_y = -1e9
+            for px, py in pts:
+                py_s = py - offset_y
+                if px < min_x: min_x = px
+                if px > max_x: max_x = px
+                if py_s < min_y: min_y = py_s
+                if py_s > max_y: max_y = py_s
+
+            pad = base_width * 2.5 + 4.0
+            ctx.save()
+            ctx.rectangle(min_x - pad, min_y - pad, (max_x - min_x) + 2.0 * pad, (max_y - min_y) + 2.0 * pad)
+            ctx.clip()
+            ctx.push_group()
+            ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+            ctx.set_line_join(cairo.LINE_JOIN_ROUND)
+            tip_x, tip_y = _draw_single_stroke_segments(
+                ctx, pts, color, base_width, slen, draw_limit, offset_y, sheen, radius_mult
+            )
+            ctx.pop_group_to_source()
+            ctx.paint_with_alpha(0.95 * alpha_mult)
+            ctx.restore()
+
+            if is_partial:
+                active_tip = (tip_x, tip_y, color)
+                break
+            acc += slen
+        return active_tip
+
+    sheen, alpha_mult, radius_mult = compute_wet_ink_shading(age)
 
     # Compute tight clip bounds for the strokes we will draw
     min_x = min_y = 1e9
     max_x = max_y = -1e9
     max_w = 2.4
     acc_b = 0.0
-    for (pts, _, bw), slen in zip(norm, lengths):
-        if acc_b >= target_len:
+    for idx, ((pts, _, bw), slen) in enumerate(zip(norm, lengths)):
+        if acc_b >= target_len or idx >= s1:
             break
-        if len(pts) >= 2:
+        if idx >= s0 and len(pts) >= 2:
             if bw > max_w:
                 max_w = bw
             for px, py in pts:
@@ -401,50 +523,27 @@ def draw_brush_strokes_progressive(
     ctx.set_line_join(cairo.LINE_JOIN_ROUND)
 
     acc, active_tip = 0.0, None
-    for (pts, color, base_width), slen in zip(norm, lengths):
-        if acc >= target_len:
+    for idx, ((pts, color, base_width), slen) in enumerate(zip(norm, lengths)):
+        if acc >= target_len or idx >= s1:
             break
+        if idx < s0:
+            acc += slen
+            continue
         if len(pts) < 2:
             acc += slen
             continue
-        r, g, b = color
         draw_limit = slen if (acc + slen <= target_len) else (target_len - acc)
         is_partial = acc + slen > target_len
-        cur = 0.0
-        tip_x, tip_y = pts[0][0], pts[0][1] - offset_y
-
-        ctx.set_source_rgb(r, g, b)
-        for i in range(len(pts) - 1):
-            x0, y0 = pts[i][0], pts[i][1] - offset_y
-            x1, y1 = pts[i + 1][0], pts[i + 1][1] - offset_y
-            seg = math.hypot(x1 - x0, y1 - y0)
-            if seg < 1e-5:
-                continue
-            done = cur + seg > draw_limit
-            if done:
-                frac = max(0.0, (draw_limit - cur) / seg)
-                x1, y1 = x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac
-            tip_x, tip_y = x1, y1
-            t_along = (cur + seg * 0.5) / max(1.0, slen)
-            w = (
-                base_width
-                * (0.68 + 0.42 * (math.sin(min(1.0, max(0.05, t_along)) * math.pi) ** 0.35))
-                * (1.0 + 0.32 * max(0.0, (y1 - y0) / (seg + 1e-5)))
-            )
-            ctx.set_line_width(w)
-            ctx.move_to(x0, y0)
-            ctx.line_to(x1, y1)
-            ctx.stroke()
-            cur += seg
-            if done:
-                break
+        tip_x, tip_y = _draw_single_stroke_segments(
+            ctx, pts, color, base_width, slen, draw_limit, offset_y, sheen, radius_mult
+        )
         if is_partial:
             active_tip = (tip_x, tip_y, color)
             break
         acc += slen
 
     ctx.pop_group_to_source()
-    ctx.paint_with_alpha(0.95)
+    ctx.paint_with_alpha(0.95 * alpha_mult)
     ctx.restore()
     return active_tip
 

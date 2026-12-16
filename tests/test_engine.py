@@ -1442,6 +1442,154 @@ class TestInkFlowEngine(unittest.TestCase):
             f"20 diagonal strokes ({ms_diag:.3f} ms/f) exceeded 1.5x of horizontal ({ms_horiz:.3f} ms/f)",
         )
 
+    def test_deferred_drying_window_settling_and_legacy_disable(self):
+        import math
+        from inkflow import (
+            INK,
+            ROYAL,
+            NativeWhiteboardScene,
+            create_notebook_paper_native,
+            native_available,
+        )
+
+        W, H = 480, 240
+        paper = create_notebook_paper_native(W, H, ruled=False, seed=7) if native_available() else (
+            create_notebook_paper_surface(W, H, ruled=False, seed=7)[1]
+        )
+        stroke = [
+            {"pts": [(40.0 + k * 25.0, 120.0 + math.sin(k * 0.5) * 18.0) for k in range(16)], "color": INK, "width": 3.4},
+            {"pts": [(60.0, 165.0), (400.0, 165.0)], "color": ROYAL, "width": 3.2},
+        ]
+        # Single stroke item explicitly scheduled over [0.0, 0.15]
+        items = [("strokes", stroke, 0.0, 0.15)]
+        dry_win = 0.10
+
+        backends = ["cairo"] + (["native"] if native_available() else [])
+        frames_by_backend = {}
+
+        for backend in backends:
+            # 1. Settling enabled: non-zero monotonic settling over [0.15, 0.25], zero diff after 0.25
+            sc = IncrementalWhiteboardScene(paper, items, W=W, H=H, backend=backend, dry_window_t=dry_win)
+            f_t016 = sc.render_frame(0.16)[0].copy()
+            f_t020, drawing_020 = sc.render_frame(0.20)
+            f_t020 = f_t020.copy()
+            self.assertFalse(drawing_020, f"{backend}: pen nib must not be active after t1=0.15")
+            self.assertEqual(sc.baked_up_to, 0, f"{backend}: stroke must remain unbaked while still wet at t=0.20")
+            self.assertEqual(sc.wet_up_to, 0)
+
+            f_t025 = sc.render_frame(0.25)[0].copy()
+            self.assertEqual(sc.baked_up_to, 1, f"{backend}: stroke must bake at t_done + dry_window_t = 0.25")
+            f_t100 = sc.render_frame(1.0)[0].copy()
+
+            diff_016_100 = float(np.abs(f_t016[:, :, :3].astype(np.float32) - f_t100[:, :, :3].astype(np.float32)).mean())
+            diff_020_100 = float(np.abs(f_t020[:, :, :3].astype(np.float32) - f_t100[:, :, :3].astype(np.float32)).mean())
+            diff_025_100 = float(np.abs(f_t025[:, :, :3].astype(np.float32) - f_t100[:, :, :3].astype(np.float32)).max())
+
+            self.assertGreater(diff_020_100, 0.0, f"{backend}: expected non-zero pixel diff between t=0.2 and t=1.0")
+            self.assertGreater(diff_016_100, diff_020_100, f"{backend}: settling should decrease monotonically toward dry")
+            self.assertEqual(diff_025_100, 0.0, f"{backend}: expected zero diff after t_done + dry_window_t")
+            frames_by_backend[backend] = (f_t016, f_t020, f_t100)
+
+            # 2. dry_window_t=0.0 reproduces legacy immediate baking exactly
+            sc_legacy = IncrementalWhiteboardScene(paper, items, W=W, H=H, backend=backend, dry_window_t=0.0)
+            f_leg_015 = sc_legacy.render_frame(0.15)[0].copy()
+            self.assertEqual(sc_legacy.baked_up_to, 1)
+            f_leg_020 = sc_legacy.render_frame(0.20)[0].copy()
+            f_leg_100 = sc_legacy.render_frame(1.0)[0].copy()
+            self.assertTrue(np.array_equal(f_leg_015, f_leg_020))
+            self.assertTrue(np.array_equal(f_leg_020, f_leg_100))
+            # Dry final frame with settling enabled must match dry_window_t=0.0 bit-for-bit
+            self.assertTrue(np.array_equal(f_t100, f_leg_100))
+
+            # 3. Invalid dry_window_t validation
+            with self.assertRaises(ValueError):
+                IncrementalWhiteboardScene(paper, items, W=W, H=H, backend=backend, dry_window_t=-0.05)
+            with self.assertRaises(ValueError):
+                IncrementalWhiteboardScene(paper, items, W=W, H=H, backend=backend, dry_window_t=float("nan"))
+
+        # 4. Native vs. PyCairo wet-to-dry parity within existing threshold (< 1.0)
+        if "native" in frames_by_backend and "cairo" in frames_by_backend:
+            for label, fc, fn in zip(
+                ("t=0.16", "t=0.20", "t=1.0"),
+                frames_by_backend["cairo"],
+                frames_by_backend["native"],
+            ):
+                mean_diff = float(np.abs(fc[:, :, :3].astype(np.float32) - fn[:, :, :3].astype(np.float32)).mean())
+                self.assertLess(mean_diff, 1.0, f"Native/Cairo parity drift at {label}: {mean_diff:.3f}")
+
+        # 5. Multi-item mixed timeline bit-exact incremental / fresh / backwards-seek parity on Native
+        if native_available():
+            from inkflow import CRIMSON, HL_YELLOW, TEAL
+
+            mixed_items = schedule_sequential([
+                ("strokes", [stroke[0]], 0.8),
+                ("hl", (40.0, 120.0, 360.0, 32.0, HL_YELLOW, 3), 0.4),
+                ("strokes", [stroke[1]], 0.8),
+                ("poly", [{"pts": [(120, 40), (260, 45), (250, 95), (115, 90)], "mode": "alpha_over", "color": TEAL, "alpha": 0.4}], 0.4),
+                ("strokes", [{"pts": [(80.0, 60.0), (380.0, 200.0)], "color": CRIMSON, "width": 3.0}], 0.6),
+            ])
+            sc_inc = NativeWhiteboardScene(paper, mixed_items, W=W, H=H, dry_window_t=0.20)
+            refs = {}
+            for t in [i / 25.0 for i in range(26)] + [1.10, 1.25]:
+                f_inc, d_inc = sc_inc.render_frame(t)
+                f_ref, d_ref = NativeWhiteboardScene(paper, mixed_items, W=W, H=H, dry_window_t=0.20).render_frame(t)
+                refs[t] = (f_ref.copy(), d_ref)
+                self.assertEqual(d_inc, d_ref, f"is_drawing mismatch at t={t}")
+                self.assertTrue(np.array_equal(f_inc, f_ref), f"Incremental mismatch at t={t}")
+
+            for t in (0.72, 0.24, 1.10, 0.40, 0.08, 1.25):
+                f_seek, d_seek = sc_inc.render_frame(t)
+                self.assertEqual(d_seek, refs[t][1])
+                self.assertTrue(np.array_equal(f_seek, refs[t][0]), f"Backwards seek mismatch at t={t}")
+
+    def test_render_mp4_advances_settling_during_hold_end(self):
+        from unittest import mock
+        from inkflow import INK, create_notebook_paper_native, native_available
+
+        W, H = 160, 96
+        paper = create_notebook_paper_native(W, H, ruled=False, seed=3) if native_available() else (
+            create_notebook_paper_surface(W, H, ruled=False, seed=3)[1]
+        )
+        stroke = [{"pts": [(20.0, 48.0), (140.0, 48.0)], "color": INK, "width": 3.5}]
+        # Stroke finishes at t=0.96, so with dry_window_t=0.15 it is still wet at t=1.0
+        items = [("strokes", stroke, 0.0, 0.96)]
+
+        class _CapturePipe:
+            def __init__(self) -> None:
+                self.frames: list[bytes] = []
+
+            def write(self, data: bytes) -> int:
+                self.frames.append(data)
+                return len(data)
+
+            def close(self) -> None:
+                pass
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdin = _CapturePipe()
+                self.stderr = None
+
+            def wait(self) -> int:
+                return 0
+
+        backends = ["cairo"] + (["native"] if native_available() else [])
+        for backend in backends:
+            sc = IncrementalWhiteboardScene(paper, items, W=W, H=H, backend=backend, dry_window_t=0.15)
+            fake_proc = _FakeProc()
+            with mock.patch("subprocess.Popen", return_value=fake_proc):
+                with tempfile.TemporaryDirectory() as tmp:
+                    sc.render_mp4(os.path.join(tmp, f"hold_{backend}.mp4"), fps=10, duration_s=1.0, hold_end_s=0.6)
+
+            # n_draw = 10, n_hold = 6 -> 16 frames total
+            frames = fake_proc.stdin.frames
+            self.assertEqual(len(frames), 16)
+            # Stroke is still wet at t=1.0 (frame 9), so first hold frame (frame 10) must differ
+            self.assertNotEqual(frames[9], frames[10], f"{backend}: hold frame did not settle")
+            # By end of hold, stroke must be fully dry-baked and trailing hold frames must repeat verbatim
+            self.assertEqual(sc.baked_up_to, 1, f"{backend}: stroke did not finish drying during hold_end_s")
+            self.assertEqual(frames[-2], frames[-1], f"{backend}: final dry hold frame not repeated")
+
 
 if __name__ == "__main__":
     unittest.main()
