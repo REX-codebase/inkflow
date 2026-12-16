@@ -199,7 +199,7 @@ class WebpageCanvas:
             self._pad_mask_ref = None
             self._precompute_pad_mask()
 
-        self.total_h = int(self.stage_buf.shape[0])
+        self.total_h = int(self._stage_buf.shape[0])
         self._margin_cursor_y = 92.0  # Collision-free MarginNoteRouter tracker for 16:9
         self._pad_cursor_y = 66.0  # Vertical cursor inside 9:16 bottom Roast Pad
         self._last_target: Rect = (120.0, 180.0, 520.0, 220.0)
@@ -347,8 +347,45 @@ class WebpageCanvas:
             max(r[3] for r in rects),
         )
 
+    @property
+    def stage_buf(self) -> np.ndarray:
+        """Composed stage BGRA buffer, materializing deferred 16:9 height extensions on first read.
+
+        Note: Beat authoring should finish before reading ``stage_buf``, since reading
+        ``stage_buf`` after each individual height-extending beat will reallocate on each read.
+        """
+        return self._materialize_stage_buf()
+
+    @stage_buf.setter
+    def stage_buf(self, value: np.ndarray) -> None:
+        self._stage_buf = value
+
+    def _materialize_stage_buf(self) -> np.ndarray:
+        """Materialize any pending 16:9 stage height extension into a single C-contiguous BGRA array."""
+        cur_h = int(self._stage_buf.shape[0])
+        if cur_h >= self.total_h or self.aspect != "16:9":
+            return self._stage_buf
+        # Tile bottom 160px strip (keeps ruled margin spacing & seam shadow seamless)
+        strip_h = min(160, max(40, cur_h - self.chrome_h))
+        strip = self._stage_buf[cur_h - strip_h : cur_h, :, :].copy()
+        # Ensure left document side stays clean white below the webpage end
+        strip[:, : self.stage_w, :] = 255
+        new_buf = np.empty((self.total_h, self.width, 4), dtype=np.uint8)
+        new_buf[:cur_h] = self._stage_buf
+        pos = cur_h
+        while pos < self.total_h:
+            chunk = min(strip_h, self.total_h - pos)
+            new_buf[pos : pos + chunk] = strip[:chunk]
+            pos += chunk
+        self._stage_buf = new_buf
+        return self._stage_buf
+
     def _ensure_stage_height(self, required_h: int) -> None:
-        """Dynamically extend 16:9 stage downward when margin notes exceed document height."""
+        """Record required 16:9 stage height; buffer allocation is deferred until first read of ``stage_buf``.
+
+        Note: Beat authoring should finish before reading ``stage_buf`` to avoid repeated
+        reallocations on intermediate reads.
+        """
         if required_h <= self.total_h:
             return
         if required_h > self.max_stage_height:
@@ -357,16 +394,7 @@ class WebpageCanvas:
             )
         if self.aspect != "16:9":
             return
-        extra = required_h - self.total_h
-        # Tile bottom 160px strip (keeps ruled margin spacing & seam shadow seamless)
-        strip_h = min(160, max(40, self.total_h - self.chrome_h))
-        strip = self.stage_buf[self.total_h - strip_h : self.total_h, :, :].copy()
-        # Ensure left document side stays clean white below the webpage end
-        strip[:, : self.stage_w, :] = 255
-        reps = (extra + strip_h - 1) // strip_h
-        ext = np.tile(strip, (reps, 1, 1))[:extra]
-        self.stage_buf = np.vstack([self.stage_buf, ext])
-        self.total_h = int(self.stage_buf.shape[0])
+        self.total_h = int(required_h)
 
     def _route_margin_y(self, target_cy: float, block_h: float, min_gap: float = 28.0) -> float:
         """Collision-free MarginNoteRouter: places note near target_cy without overlapping prior notes."""
