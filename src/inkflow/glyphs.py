@@ -275,8 +275,9 @@ def _emit_char_strokes(
     out: List[StrokeDict] = []
     for si, st in enumerate(g_strokes):
         raw = [(x + (px + (0.5 - py) * slant) * size, y + py * size + dy_b) for px, py in st]
-        sm = catmull_rom_chain(raw, 4) if len(raw) >= 3 else raw
-        out.append({"pts": add_hand_wobble(sm, 0.24, seed + ci * 7 + si), "color": color, "width": width})
+        wobbled = add_hand_wobble(raw, 0.24, seed + ci * 7 + si)
+        sm = catmull_rom_chain(wobbled, 4) if len(wobbled) >= 3 else wobbled
+        out.append({"pts": sm, "color": color, "width": width})
     return out, adv * size * 1.02
 
 
@@ -316,11 +317,11 @@ def build_handwriting_strokes(
                     lx = cx + (px + (0.5 - py) * slant) * size
                     ly = cy + py * size + dy_b
                     raw.append((x + lx * ca - ly * sa, y + lx * sa + ly * ca))
-                sm = catmull_rom_chain(raw, 4) if len(raw) >= 3 else raw
-                wobbled = add_hand_wobble(sm, 0.26, seed + ci * 7 + si)
+                wobbled = add_hand_wobble(raw, 0.26, seed + ci * 7 + si)
+                sm = catmull_rom_chain(wobbled, 4) if len(wobbled) >= 3 else wobbled
                 if as_dicts:
-                    all_strokes.append({"pts": wobbled, "color": color, "width": width})
+                    all_strokes.append({"pts": sm, "color": color, "width": width})
                 else:
-                    all_strokes.append(wobbled)
+                    all_strokes.append(sm)
             cx += adv * size * 1.02
     return all_strokes

@@ -9,6 +9,19 @@ def _hash_noise(i, seed=0):
     return (x - math.floor(x)) * 2.0 - 1.0
 
 
+def _grad_noise_1d(u, seed=0):
+    """Deterministic C2-smooth 1D gradient (Perlin) noise normalized to [-1, 1]."""
+    i0 = math.floor(u)
+    i1 = i0 + 1
+    f = u - i0
+    fade = f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
+    g0 = _hash_noise(i0, seed)
+    g1 = _hash_noise(i1, seed)
+    v0 = g0 * f
+    v1 = g1 * (f - 1.0)
+    return 2.0 * (v0 + (v1 - v0) * fade)
+
+
 def catmull_rom_chain(pts, samples_per_seg=5):
     """Smooth a polyline with a Catmull-Rom spline."""
     if len(pts) < 3:
@@ -37,17 +50,39 @@ def catmull_rom_chain(pts, samples_per_seg=5):
     return out
 
 
-def add_hand_wobble(pts, amp=0.45, seed=1):
-    """Apply deterministic organic hand-tremor perturbation tapered at stroke ends."""
-    if len(pts) < 2 or amp <= 0:
+def add_hand_wobble(pts, amp=0.45, seed=1, wavelength=18.0):
+    """Apply deterministic arc-length smooth hand-tremor perturbation tapered at stroke ends."""
+    n = len(pts)
+    if n < 2 or amp <= 0:
         return list(pts)
+
+    cum = [0.0]
+    for i in range(1, n):
+        cum.append(cum[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+    total = cum[-1]
+    if not math.isfinite(total) or total < 1e-6:
+        return list(pts)
+
+    inv_wl = 1.0 / max(1.0, float(wavelength))
+    taper_frac = 0.20
     out = []
     for i, (x, y) in enumerate(pts):
-        edge = min(1.0, i / 3.0, (len(pts) - 1 - i) / 3.0) if len(pts) > 4 else 0.5
+        s = cum[i]
+        u = s / total
+        if u <= 0.0 or u >= 1.0:
+            edge = 0.0
+        elif u < taper_frac:
+            edge = 0.5 * (1.0 - math.cos(math.pi * (u / taper_frac)))
+        elif u > 1.0 - taper_frac:
+            edge = 0.5 * (1.0 - math.cos(math.pi * ((1.0 - u) / taper_frac)))
+        else:
+            edge = 1.0
+
+        u_noise = s * inv_wl
         out.append(
             (
-                x + _hash_noise(i * 1.37, seed) * amp * edge,
-                y + _hash_noise(i * 1.91, seed + 17) * amp * edge,
+                x + _grad_noise_1d(u_noise, seed) * amp * edge,
+                y + _grad_noise_1d(u_noise, seed + 17) * amp * edge,
             )
         )
     return out
