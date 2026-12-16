@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextvars
 import difflib
 import ipaddress
 import math
 import re
 import socket
+import time
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -602,6 +604,10 @@ _PLAYWRIGHT_WORD_RECTS_JS = """
 
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 _MAX_REDIRECTS = 10
+_DNS_CACHE_TTL_S: float = 10.0
+_DNS_VALIDATION_CACHE: contextvars.ContextVar[Optional[Dict[Tuple[str, int], float]]] = (
+    contextvars.ContextVar("inkflow_dns_validation_cache", default=None)
+)
 
 
 def _is_globally_routable_ip(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
@@ -657,6 +663,15 @@ def validate_url(url: str, *, allow_private_network: bool = False) -> str:
             raise ValueError(f"URL target IP {literal_ip} is not globally routable")
         return cleaned
 
+    dns_cache = _DNS_VALIDATION_CACHE.get()
+    cache_key = (host_no_zone.lower(), port)
+    if dns_cache is not None:
+        expires_at = dns_cache.get(cache_key)
+        if expires_at is not None:
+            if time.monotonic() < expires_at:
+                return cleaned
+            dns_cache.pop(cache_key, None)
+
     try:
         addrinfo = socket.getaddrinfo(host_no_zone, port, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -673,6 +688,9 @@ def validate_url(url: str, *, allow_private_network: bool = False) -> str:
                 f"Hostname {hostname!r} resolved to non-global IP address {resolved_ip}"
             )
 
+    if dns_cache is not None:
+        dns_cache[cache_key] = time.monotonic() + _DNS_CACHE_TTL_S
+
     return cleaned
 
 
@@ -687,125 +705,135 @@ def _render_via_playwright(
     allow_javascript: bool = True,
     allow_private_network: bool = False,
 ) -> Tuple[np.ndarray, TextSpanIndex]:
-    if url is not None:
-        url = validate_url(url, allow_private_network=allow_private_network)
+    dns_cache: Dict[Tuple[str, int], float] = {}
+    cache_token = _DNS_VALIDATION_CACHE.set(dns_cache)
+    try:
+        if url is not None:
+            url = validate_url(url, allow_private_network=allow_private_network)
 
-    from playwright.sync_api import sync_playwright
+        from playwright.sync_api import sync_playwright
 
-    blocked_nav_error: Optional[ValueError] = None
+        blocked_nav_error: Optional[ValueError] = None
 
-    with sync_playwright() as p:
-        launch_kwargs: dict[str, Any] = {"headless": True}
-        for exe in ("/usr/bin/chromium", "/usr/bin/google-chrome", "/usr/bin/chromium-browser"):
-            if Path(exe).exists():
-                launch_kwargs["executable_path"] = exe
-                break
-        browser = p.chromium.launch(**launch_kwargs)
-        try:
-            page = browser.new_page(
-                viewport={"width": stage_w, "height": 1080},
-                device_scale_factor=1,
-                java_script_enabled=allow_javascript,
-            )
+        with sync_playwright() as p:
+            launch_kwargs: dict[str, Any] = {"headless": True}
+            for exe in ("/usr/bin/chromium", "/usr/bin/google-chrome", "/usr/bin/chromium-browser"):
+                if Path(exe).exists():
+                    launch_kwargs["executable_path"] = exe
+                    break
+            browser = p.chromium.launch(**launch_kwargs)
+            try:
+                page = browser.new_page(
+                    viewport={"width": stage_w, "height": 1080},
+                    device_scale_factor=1,
+                    java_script_enabled=allow_javascript,
+                )
 
-            def _record_nav_block(route: Any, err: ValueError) -> None:
-                nonlocal blocked_nav_error
-                if (
-                    blocked_nav_error is None
-                    and route.request.is_navigation_request()
-                    and route.request.frame == page.main_frame
-                ):
-                    blocked_nav_error = err
-
-            def _handle_route(route: Any) -> None:
-                req_url = route.request.url
-                req_scheme = urlsplit(req_url).scheme.lower()
-
-                if not allow_network:
-                    if req_url == "about:blank" or (
-                        req_scheme == "data" and not route.request.is_navigation_request()
+                def _record_nav_block(route: Any, err: ValueError) -> None:
+                    nonlocal blocked_nav_error
+                    if (
+                        blocked_nav_error is None
+                        and route.request.is_navigation_request()
+                        and route.request.frame == page.main_frame
                     ):
-                        route.continue_()
-                    else:
+                        blocked_nav_error = err
+
+                def _handle_route(route: Any) -> None:
+                    route_cache_token = _DNS_VALIDATION_CACHE.set(dns_cache)
+                    try:
+                        req_url = route.request.url
+                        req_scheme = urlsplit(req_url).scheme.lower()
+
+                        if not allow_network:
+                            if req_url == "about:blank" or (
+                                req_scheme == "data" and not route.request.is_navigation_request()
+                            ):
+                                route.continue_()
+                            else:
+                                _record_nav_block(
+                                    route,
+                                    ValueError(f"Outbound network request blocked in offline mode: {req_url!r}"),
+                                )
+                                route.abort("blockedbyclient")
+                            return
+
+                        if req_url == "about:blank" or (
+                            req_scheme == "data" and not route.request.is_navigation_request()
+                        ):
+                            route.continue_()
+                            return
+
+                        cur_url = req_url
+                        cur_method = route.request.method
+                        for hop in range(_MAX_REDIRECTS + 1):
+                            try:
+                                cur_url = validate_url(cur_url, allow_private_network=allow_private_network)
+                            except ValueError as exc:
+                                _record_nav_block(route, exc)
+                                route.abort("blockedbyclient")
+                                return
+
+                            try:
+                                if hop == 0:
+                                    resp = route.fetch(max_redirects=0, timeout=timeout_ms)
+                                else:
+                                    fetch_kwargs: dict[str, Any] = {
+                                        "url": cur_url,
+                                        "method": cur_method,
+                                        "max_redirects": 0,
+                                        "timeout": timeout_ms,
+                                    }
+                                    if cur_method == "GET":
+                                        fetch_kwargs["post_data"] = None
+                                    resp = route.fetch(**fetch_kwargs)
+                            except Exception:
+                                route.abort("failed")
+                                return
+
+                            location = resp.headers.get("location")
+                            if 300 <= resp.status < 400 and location:
+                                next_url = urljoin(cur_url, location)
+                                if resp.status in (301, 302, 303) and cur_method == "POST":
+                                    cur_method = "GET"
+                                resp.dispose()
+                                cur_url = next_url
+                                continue
+
+                            route.fulfill(response=resp)
+                            return
+
                         _record_nav_block(
                             route,
-                            ValueError(f"Outbound network request blocked in offline mode: {req_url!r}"),
+                            ValueError(f"Too many redirects while loading {req_url!r}"),
                         )
                         route.abort("blockedbyclient")
-                    return
+                    finally:
+                        _DNS_VALIDATION_CACHE.reset(route_cache_token)
 
-                if req_url == "about:blank" or (
-                    req_scheme == "data" and not route.request.is_navigation_request()
-                ):
-                    route.continue_()
-                    return
+                page.route("**/*", _handle_route)
 
-                cur_url = req_url
-                cur_method = route.request.method
-                for hop in range(_MAX_REDIRECTS + 1):
+                if url is not None:
                     try:
-                        cur_url = validate_url(cur_url, allow_private_network=allow_private_network)
-                    except ValueError as exc:
-                        _record_nav_block(route, exc)
-                        route.abort("blockedbyclient")
-                        return
-
-                    try:
-                        if hop == 0:
-                            resp = route.fetch(max_redirects=0, timeout=timeout_ms)
-                        else:
-                            fetch_kwargs: dict[str, Any] = {
-                                "url": cur_url,
-                                "method": cur_method,
-                                "max_redirects": 0,
-                                "timeout": timeout_ms,
-                            }
-                            if cur_method == "GET":
-                                fetch_kwargs["post_data"] = None
-                            resp = route.fetch(**fetch_kwargs)
-                    except Exception:
-                        route.abort("failed")
-                        return
-
-                    location = resp.headers.get("location")
-                    if 300 <= resp.status < 400 and location:
-                        next_url = urljoin(cur_url, location)
-                        if resp.status in (301, 302, 303) and cur_method == "POST":
-                            cur_method = "GET"
-                        resp.dispose()
-                        cur_url = next_url
-                        continue
-
-                    route.fulfill(response=resp)
-                    return
-
-                _record_nav_block(
-                    route,
-                    ValueError(f"Too many redirects while loading {req_url!r}"),
-                )
-                route.abort("blockedbyclient")
-
-            page.route("**/*", _handle_route)
-
-            if url is not None:
-                try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                except Exception as exc:
+                        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    except Exception as exc:
+                        if blocked_nav_error is not None:
+                            raise blocked_nav_error from exc
+                        raise
+                    page.wait_for_timeout(1200)
                     if blocked_nav_error is not None:
-                        raise blocked_nav_error from exc
-                    raise
-                page.wait_for_timeout(1200)
-                if blocked_nav_error is not None:
-                    raise blocked_nav_error
-            else:
-                assert html is not None
-                page.set_content(html, wait_until="load")
-                page.wait_for_timeout(200)
+                        raise blocked_nav_error
+                else:
+                    assert html is not None
+                    page.set_content(html, wait_until="load")
+                    page.wait_for_timeout(200)
 
-            raw_spans = page.evaluate(_PLAYWRIGHT_WORD_RECTS_JS)
-            png_bytes = page.screenshot(full_page=True, type="png")
-        finally:
-            browser.close()
+                raw_spans = page.evaluate(_PLAYWRIGHT_WORD_RECTS_JS)
+                png_bytes = page.screenshot(full_page=True, type="png")
+            finally:
+                browser.close()
+    finally:
+        dns_cache.clear()
+        _DNS_VALIDATION_CACHE.reset(cache_token)
 
     arr = np.frombuffer(png_bytes, dtype=np.uint8)
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -858,7 +886,6 @@ def ingest_url(
     allow_private_network: bool = False,
 ) -> Tuple[np.ndarray, TextSpanIndex]:
     """Fetch and render a live URL via headless Chromium to a BGRA stage buffer + ``TextSpanIndex``."""
-    validate_url(url, allow_private_network=allow_private_network)
     return _render_via_playwright(
         url=url,
         stage_w=stage_w,
