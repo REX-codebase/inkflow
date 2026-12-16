@@ -151,6 +151,62 @@ static void paper_layer_fill_row(float *dst, int32_t gw, int32_t gy, uint64_t se
     }
 }
 
+static inline void paper_layer_accum_fixed(
+    float * restrict row_grain,
+    int32_t W,
+    const float * restrict rtop,
+    const float * restrict rbot,
+    const float * restrict slut,
+    float sy,
+    int32_t cw,
+    int32_t overwrite
+) {
+    int32_t x = 0;
+    int32_t gx = 0;
+    float v0 = rtop[0] + sy * (rbot[0] - rtop[0]);
+    int32_t limit = W - cw;
+
+    if (overwrite) {
+        while (x <= limit) {
+            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
+            float dv = v1 - v0;
+            float * restrict dst = row_grain + x;
+            for (int32_t rx = 0; rx < cw; ++rx) {
+                dst[rx] = v0 + dv * slut[rx];
+            }
+            v0 = v1;
+            x += cw;
+            ++gx;
+        }
+        if (x < W) {
+            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
+            float dv = v1 - v0;
+            for (int32_t rx = 0; x + rx < W; ++rx) {
+                row_grain[x + rx] = v0 + dv * slut[rx];
+            }
+        }
+    } else {
+        while (x <= limit) {
+            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
+            float dv = v1 - v0;
+            float * restrict dst = row_grain + x;
+            for (int32_t rx = 0; rx < cw; ++rx) {
+                dst[rx] += v0 + dv * slut[rx];
+            }
+            v0 = v1;
+            x += cw;
+            ++gx;
+        }
+        if (x < W) {
+            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
+            float dv = v1 - v0;
+            for (int32_t rx = 0; x + rx < W; ++rx) {
+                row_grain[x + rx] += v0 + dv * slut[rx];
+            }
+        }
+    }
+}
+
 static void paper_layer_accum_row(
     float * restrict row_grain,
     int32_t W,
@@ -162,42 +218,44 @@ static void paper_layer_accum_row(
     const float * restrict rbot = L->row_bot;
     const float * restrict slut = L->smooth_x;
     const int32_t cw = L->cw;
-    int32_t x = 0;
-    int32_t gx = 0;
 
-    if (cw == 2) {
+    if (cw == 2 && !overwrite) {
+        int32_t x = 0;
+        int32_t gx = 0;
+        float v0 = rtop[0] + sy * (rbot[0] - rtop[0]);
         int32_t limit = W - 1;
         while (x < limit) {
-            float v0 = rtop[gx] + sy * (rbot[gx] - rtop[gx]);
             float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
             row_grain[x] += v0;
             row_grain[x + 1] += 0.5f * (v0 + v1);
+            v0 = v1;
             x += 2;
             ++gx;
         }
         if (x < W) {
-            float v0 = rtop[gx] + sy * (rbot[gx] - rtop[gx]);
             row_grain[x] += v0;
         }
         return;
     }
 
-    if (cw == 3) {
+    if (cw == 3 && !overwrite) {
         const float s1 = slut[1];
         const float s2 = slut[2];
+        int32_t x = 0;
+        int32_t gx = 0;
+        float v0 = rtop[0] + sy * (rbot[0] - rtop[0]);
         int32_t limit = W - 2;
         while (x < limit) {
-            float v0 = rtop[gx] + sy * (rbot[gx] - rtop[gx]);
             float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
             float dv = v1 - v0;
             row_grain[x] += v0;
             row_grain[x + 1] += v0 + dv * s1;
             row_grain[x + 2] += v0 + dv * s2;
+            v0 = v1;
             x += 3;
             ++gx;
         }
         if (x < W) {
-            float v0 = rtop[gx] + sy * (rbot[gx] - rtop[gx]);
             float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
             float dv = v1 - v0;
             for (int32_t rx = 0; x + rx < W; ++rx) {
@@ -207,46 +265,20 @@ static void paper_layer_accum_row(
         return;
     }
 
-    int32_t limit = W - cw;
-    if (overwrite) {
-        while (x <= limit) {
-            float v0 = rtop[gx] + sy * (rbot[gx] - rtop[gx]);
-            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
-            float dv = v1 - v0;
-            for (int32_t rx = 0; rx < cw; ++rx) {
-                row_grain[x + rx] = v0 + dv * slut[rx];
-            }
-            x += cw;
-            ++gx;
-        }
-        if (x < W) {
-            float v0 = rtop[gx] + sy * (rbot[gx] - rtop[gx]);
-            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
-            float dv = v1 - v0;
-            for (int32_t rx = 0; x + rx < W; ++rx) {
-                row_grain[x + rx] = v0 + dv * slut[rx];
-            }
-        }
-    } else {
-        while (x <= limit) {
-            float v0 = rtop[gx] + sy * (rbot[gx] - rtop[gx]);
-            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
-            float dv = v1 - v0;
-            for (int32_t rx = 0; rx < cw; ++rx) {
-                row_grain[x + rx] += v0 + dv * slut[rx];
-            }
-            x += cw;
-            ++gx;
-        }
-        if (x < W) {
-            float v0 = rtop[gx] + sy * (rbot[gx] - rtop[gx]);
-            float v1 = rtop[gx + 1] + sy * (rbot[gx + 1] - rtop[gx + 1]);
-            float dv = v1 - v0;
-            for (int32_t rx = 0; x + rx < W; ++rx) {
-                row_grain[x + rx] += v0 + dv * slut[rx];
-            }
-        }
+    if (cw == 24 && overwrite) {
+        paper_layer_accum_fixed(row_grain, W, rtop, rbot, slut, sy, 24, 1);
+        return;
     }
+    if (cw == 6 && !overwrite) {
+        paper_layer_accum_fixed(row_grain, W, rtop, rbot, slut, sy, 6, 0);
+        return;
+    }
+    if (cw == 32 && !overwrite) {
+        paper_layer_accum_fixed(row_grain, W, rtop, rbot, slut, sy, 32, 0);
+        return;
+    }
+
+    paper_layer_accum_fixed(row_grain, W, rtop, rbot, slut, sy, cw, overwrite);
 }
 
 /* ============================================================================
@@ -344,20 +376,28 @@ INKFLOW_API void inkflow_create_paper(
 
         float ny = (float)y * inv_hh - 1.0f;
         float ny2 = ny * ny;
-        uint8_t *row = bgra + (size_t)y * (size_t)W * 4u;
+        float base_vig = 1.0f - 0.055f * ny2;
+        uint8_t * restrict row = bgra + (size_t)y * (size_t)W * 4u;
+        const float * restrict rg = row_grain;
+        const float * restrict nx2r = nx2_row;
         for (int32_t x = 0; x < W; ++x) {
-            float r2 = nx2_row[x] + ny2;
-            if (r2 > 2.0f) r2 = 2.0f;
-            float vig = 1.0f - 0.055f * r2;
-            float g = row_grain[x];
-            uint32_t b8 = (uint32_t)(clampf((232.0f + g) * vig, 0.0f, 255.0f) + 0.5f);
-            uint32_t g8 = (uint32_t)(clampf((241.0f + g) * vig, 0.0f, 255.0f) + 0.5f);
-            uint32_t r8 = (uint32_t)(clampf((244.0f + g) * vig, 0.0f, 255.0f) + 0.5f);
-            uint8_t *px = row + (size_t)x * 4u;
-            px[0] = (uint8_t)b8;
-            px[1] = (uint8_t)g8;
-            px[2] = (uint8_t)r8;
-            px[3] = 255u;
+            float vig = base_vig - 0.055f * nx2r[x];
+            float g = rg[x];
+            int32_t b8 = (int32_t)((232.0f + g) * vig + 0.5f);
+            int32_t g8 = (int32_t)((241.0f + g) * vig + 0.5f);
+            int32_t r8 = (int32_t)((244.0f + g) * vig + 0.5f);
+            b8 = b8 < 0 ? 0 : (b8 > 255 ? 255 : b8);
+            g8 = g8 < 0 ? 0 : (g8 > 255 ? 255 : g8);
+            r8 = r8 < 0 ? 0 : (r8 > 255 ? 255 : r8);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            uint32_t pix = (uint32_t)b8 | ((uint32_t)g8 << 8) | ((uint32_t)r8 << 16) | 0xFF000000u;
+            memcpy(row + (size_t)x * 4u, &pix, 4u);
+#else
+            row[(size_t)x * 4u + 0u] = (uint8_t)b8;
+            row[(size_t)x * 4u + 1u] = (uint8_t)g8;
+            row[(size_t)x * 4u + 2u] = (uint8_t)r8;
+            row[(size_t)x * 4u + 3u] = 255u;
+#endif
         }
     }
 

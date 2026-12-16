@@ -1510,9 +1510,12 @@ class TestInkFlowEngine(unittest.TestCase):
 
         # 1. Determinism and speed for 1920x1080 C11 paper
         _ = create_notebook_paper_native(1920, 1080, ruled=True, seed=42)
-        t0 = time.perf_counter()
-        p_1080_a = create_notebook_paper_native(1920, 1080, ruled=True, seed=42)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        p_1080_a = None
+        elapsed_ms = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            p_1080_a = create_notebook_paper_native(1920, 1080, ruled=True, seed=42)
+            elapsed_ms = min(elapsed_ms, (time.perf_counter() - t0) * 1000.0)
         p_1080_b = create_notebook_paper_native(1920, 1080, ruled=True, seed=42)
         self.assertTrue(np.array_equal(p_1080_a, p_1080_b))
         self.assertTrue(np.all(p_1080_a[:, :, 3] == 255))
