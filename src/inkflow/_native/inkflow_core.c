@@ -964,6 +964,145 @@ INKFLOW_API void inkflow_multiply_blit(
     );
 }
 
+INKFLOW_API void inkflow_multiply_blit_rect(
+    uint8_t *dst_bgra,
+    int32_t W,
+    int32_t H,
+    const uint8_t *src_bgr,
+    int32_t src_w,
+    int32_t src_h,
+    int32_t rx0,
+    int32_t ry0,
+    int32_t rx1,
+    int32_t ry1,
+    const uint8_t *mask_u8,
+    int32_t mask_stride,
+    int32_t dst_x,
+    int32_t dst_y,
+    uint64_t *dirty_bits,
+    int32_t num_words
+) {
+    if (!dst_bgra || !src_bgr || W <= 0 || H <= 0 || src_w <= 0 || src_h <= 0) return;
+
+    if (rx0 < 0) rx0 = 0;
+    if (ry0 < 0) ry0 = 0;
+    if (rx1 > src_w) rx1 = src_w;
+    if (ry1 > src_h) ry1 = src_h;
+    if (rx0 >= rx1 || ry0 >= ry1) return;
+    if (mask_u8 && mask_stride < (rx1 - rx0)) return;
+    if (num_words <= 0) dirty_bits = NULL;
+
+    int64_t W64 = (int64_t)W;
+    int64_t H64 = (int64_t)H;
+    int64_t dst_x64 = (int64_t)dst_x;
+    int64_t dst_y64 = (int64_t)dst_y;
+    int64_t rx0_64 = (int64_t)rx0;
+    int64_t ry0_64 = (int64_t)ry0;
+    int64_t rx1_64 = (int64_t)rx1;
+    int64_t ry1_64 = (int64_t)ry1;
+
+    int64_t dx0 = dst_x64 + rx0_64;
+    int64_t dy0 = dst_y64 + ry0_64;
+    int64_t dx1 = dst_x64 + rx1_64;
+    int64_t dy1 = dst_y64 + ry1_64;
+
+    if (dx0 >= W64 || dy0 >= H64 || dx1 <= 0 || dy1 <= 0) {
+        return;
+    }
+
+    int64_t sx_start = (dx0 < 0) ? (rx0_64 - dx0) : rx0_64;
+    int64_t sy_start = (dy0 < 0) ? (ry0_64 - dy0) : ry0_64;
+    int64_t sx_end = (dx1 > W64) ? (rx1_64 - (dx1 - W64)) : rx1_64;
+    int64_t sy_end = (dy1 > H64) ? (ry1_64 - (dy1 - H64)) : ry1_64;
+    if (sx_start >= sx_end || sy_start >= sy_end) return;
+
+    size_t dst_stride = (size_t)W64 * 4u;
+    size_t src_stride = (size_t)src_w * 3u;
+    size_t m_stride = (size_t)mask_stride;
+    int32_t tiles_x = (W + TILE_SIZE - 1) >> TILE_SHIFT;
+
+    for (int64_t sy = sy_start; sy < sy_end; ++sy) {
+        int64_t dy = dst_y64 + sy;
+        const uint8_t *srow = src_bgr + (size_t)sy * src_stride;
+        const uint8_t *mrow = mask_u8 ? (mask_u8 + (size_t)(sy - ry0_64) * m_stride) : NULL;
+        uint8_t *drow = dst_bgra + (size_t)dy * dst_stride;
+        int32_t row_tile_base = (int32_t)(dy >> TILE_SHIFT) * tiles_x;
+        int32_t last_tx = -1;
+
+        for (int64_t sx = sx_start; sx < sx_end; ++sx) {
+            if (mrow && mrow[sx - rx0_64] == 0u) continue;
+            const uint8_t *sp = srow + (size_t)sx * 3u;
+            if (sp[0] == 255u && sp[1] == 255u && sp[2] == 255u) continue;
+            int64_t dx = dst_x64 + sx;
+            uint8_t *dp = drow + (size_t)dx * 4u;
+            dp[0] = (uint8_t)((dp[0] * (uint32_t)sp[0] + 127u) / 255u);
+            dp[1] = (uint8_t)((dp[1] * (uint32_t)sp[1] + 127u) / 255u);
+            dp[2] = (uint8_t)((dp[2] * (uint32_t)sp[2] + 127u) / 255u);
+
+            if (dirty_bits) {
+                int32_t tx = (int32_t)(dx >> TILE_SHIFT);
+                if (tx != last_tx) {
+                    last_tx = tx;
+                    int32_t tid = row_tile_base + tx;
+                    int32_t word = tid >> 6;
+                    if (word >= 0 && word < num_words) {
+                        dirty_bits[word] |= ((uint64_t)1u << (uint32_t)(tid & 63));
+                    }
+                }
+            }
+        }
+    }
+}
+
+INKFLOW_API void inkflow_multiply_blit_indexed(
+    uint8_t *dst_bgra,
+    int32_t W,
+    int32_t H,
+    const int32_t *xs,
+    const int32_t *ys,
+    const uint8_t *src_bgr,
+    int32_t count,
+    int32_t dst_x,
+    int32_t dst_y,
+    uint64_t *dirty_bits,
+    int32_t num_words
+) {
+    if (!dst_bgra || !xs || !ys || !src_bgr || W <= 0 || H <= 0 || count <= 0) return;
+    if (num_words <= 0) dirty_bits = NULL;
+
+    int64_t W64 = (int64_t)W;
+    int64_t H64 = (int64_t)H;
+    int64_t dst_x64 = (int64_t)dst_x;
+    int64_t dst_y64 = (int64_t)dst_y;
+    size_t dst_stride = (size_t)W64 * 4u;
+    int32_t tiles_x = (W + TILE_SIZE - 1) >> TILE_SHIFT;
+    int32_t last_tid = -1;
+
+    for (int32_t i = 0; i < count; ++i) {
+        const uint8_t *sp = src_bgr + (size_t)i * 3u;
+        if (sp[0] == 255u && sp[1] == 255u && sp[2] == 255u) continue;
+        int64_t dx = dst_x64 + (int64_t)xs[i];
+        int64_t dy = dst_y64 + (int64_t)ys[i];
+        if (dx < 0 || dx >= W64 || dy < 0 || dy >= H64) continue;
+
+        uint8_t *dp = dst_bgra + (size_t)dy * dst_stride + (size_t)dx * 4u;
+        dp[0] = (uint8_t)((dp[0] * (uint32_t)sp[0] + 127u) / 255u);
+        dp[1] = (uint8_t)((dp[1] * (uint32_t)sp[1] + 127u) / 255u);
+        dp[2] = (uint8_t)((dp[2] * (uint32_t)sp[2] + 127u) / 255u);
+
+        if (dirty_bits) {
+            int32_t tid = (int32_t)(dy >> TILE_SHIFT) * tiles_x + (int32_t)(dx >> TILE_SHIFT);
+            if (tid != last_tid) {
+                last_tid = tid;
+                int32_t word = tid >> 6;
+                if (word >= 0 && word < num_words) {
+                    dirty_bits[word] |= ((uint64_t)1u << (uint32_t)(tid & 63));
+                }
+            }
+        }
+    }
+}
+
 
 /* ============================================================================
  * 7. SCANLINE ANTI-ALIASED POLYGON MASK FILLER (INKFLOW 2.5D PAPER3D KERNEL)

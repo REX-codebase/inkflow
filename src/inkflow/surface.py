@@ -201,6 +201,9 @@ class TracedWatercolorArt:
         ink_soft = cv2.dilate(ink_u8, np.ones((2, 2), np.uint8), iterations=1)
         self.ink_bgr[ink_soft > 0] = norm[ink_soft > 0]
         self.wash_bgr = norm.copy()
+        self._ink_f32 = self.ink_bgr.astype(np.float32)
+        self._wash_delta_f32 = self.wash_bgr.astype(np.float32) - self._ink_f32
+        self._non_ink_mask = ink_soft == 0
 
         contours, _ = cv2.findContours(ink_u8, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
         raw_paths = []
@@ -242,6 +245,35 @@ class TracedWatercolorArt:
         yy, xx = np.mgrid[0:self.h, 0:self.w].astype(np.float32)
         denom = max(1.0, self.w * 0.65 + self.h * 0.85)
         self.wash_order = np.clip((xx * 0.65 + yy * 0.85) / denom + 0.045 * np.sin(yy * 0.06), 0.0, 1.0)
+
+        # Pre-sort non-ink, non-white wash pixels by wash_order for O(band) contiguous wash blending
+        wash_active_mask = self._non_ink_mask & np.any(self.wash_bgr < 255, axis=2)
+        wy, wx = np.nonzero(wash_active_mask)
+        if wy.size > 0:
+            ord_vals = self.wash_order[wy, wx]
+            order = np.argsort(ord_vals, kind="mergesort")
+            self._wash_y = np.ascontiguousarray(wy[order], dtype=np.int32)
+            self._wash_x = np.ascontiguousarray(wx[order], dtype=np.int32)
+            self._wash_ord_sorted = np.ascontiguousarray(ord_vals[order], dtype=np.float32)
+            self._wash_bgr_sorted = np.ascontiguousarray(self.wash_bgr[self._wash_y, self._wash_x], dtype=np.uint8)
+            self._wash_ink_f32_sorted = np.ascontiguousarray(
+                self._ink_f32[self._wash_y, self._wash_x], dtype=np.float32
+            )
+            self._wash_delta_f32_sorted = np.ascontiguousarray(
+                self._wash_delta_f32[self._wash_y, self._wash_x], dtype=np.float32
+            )
+            self._wash_flat_idx = np.ascontiguousarray(
+                self._wash_y.astype(np.intp) * self.w + self._wash_x.astype(np.intp)
+            )
+        else:
+            self._wash_y = np.empty(0, dtype=np.int32)
+            self._wash_x = np.empty(0, dtype=np.int32)
+            self._wash_ord_sorted = np.empty(0, dtype=np.float32)
+            self._wash_bgr_sorted = np.empty((0, 3), dtype=np.uint8)
+            self._wash_ink_f32_sorted = np.empty((0, 3), dtype=np.float32)
+            self._wash_delta_f32_sorted = np.empty((0, 3), dtype=np.float32)
+            self._wash_flat_idx = np.empty(0, dtype=np.intp)
+
         self._bgra = np.full((self.h, self.w, 4), 255, dtype=np.uint8)
         self._surf = cairo.ImageSurface.create_for_data(self._bgra, cairo.FORMAT_ARGB32, self.w, self.h, self.w * 4)
         self.reset()
@@ -257,9 +289,24 @@ class TracedWatercolorArt:
         self.finished_ink = False
         self._last_key: Optional[float] = None
         self._last_progress = -1.0
+        self._wash_done_idx = 0
+        self._native_wash_baked_idx = 0
+        self._ink_bx0 = self.w
+        self._ink_by0 = self.h
+        self._ink_bx1 = 0
+        self._ink_by1 = 0
+        self._bgra.fill(255)
+        self._surf.mark_dirty()
 
-    def _advance_ink_to(self, target_len: float) -> Optional[Point]:
+    def _advance_ink_to(
+        self, target_len: float
+    ) -> Tuple[Optional[Point], Optional[Tuple[int, int, int, int]], Optional[np.ndarray]]:
         budget = target_len - self.drawn_len
+        segs: List[Tuple[int, int, int, int]] = []
+        min_x = self.w
+        min_y = self.h
+        max_x = -1
+        max_y = -1
         while budget > 0 and self.cur_path_idx < len(self.paths):
             pts = self.paths[self.cur_path_idx]
             if self.cur_pt_idx >= len(pts) - 1:
@@ -278,7 +325,6 @@ class TracedWatercolorArt:
             sx, sy = p0[0] + dx * (self.cur_seg_rem / seg), p0[1] + dy * (self.cur_seg_rem / seg)
             if budget >= rem:
                 ex, ey = p1[0], p1[1]
-                cv2.line(self.reveal_mask, (int(sx), int(sy)), (int(ex), int(ey)), 255, 10)
                 self.drawn_len += rem
                 budget -= rem
                 self.cur_pt_idx += 1
@@ -286,12 +332,46 @@ class TracedWatercolorArt:
             else:
                 frac = (self.cur_seg_rem + budget) / seg
                 ex, ey = p0[0] + dx * frac, p0[1] + dy * frac
-                cv2.line(self.reveal_mask, (int(sx), int(sy)), (int(ex), int(ey)), 255, 10)
                 self.drawn_len += budget
                 self.cur_seg_rem += budget
                 budget = 0.0
+            ix0, iy0 = int(sx), int(sy)
+            ix1, iy1 = int(ex), int(ey)
+            segs.append((ix0, iy0, ix1, iy1))
+            if ix0 < min_x:
+                min_x = ix0
+            if ix1 < min_x:
+                min_x = ix1
+            if iy0 < min_y:
+                min_y = iy0
+            if iy1 < min_y:
+                min_y = iy1
+            if ix0 > max_x:
+                max_x = ix0
+            if ix1 > max_x:
+                max_x = ix1
+            if iy0 > max_y:
+                max_y = iy0
+            if iy1 > max_y:
+                max_y = iy1
             self.last_tip = (self.x0 + ex, self.y0 + ey)
-        return self.last_tip
+
+        if not segs:
+            return self.last_tip, None, None
+
+        rx0 = max(0, min_x - 6)
+        ry0 = max(0, min_y - 6)
+        rx1 = min(self.w, max_x + 7)
+        ry1 = min(self.h, max_y + 7)
+        if rx0 >= rx1 or ry0 >= ry1:
+            return self.last_tip, None, None
+
+        prev_sub = self.reveal_mask[ry0:ry1, rx0:rx1].copy()
+        for ix0, iy0, ix1, iy1 in segs:
+            cv2.line(self.reveal_mask, (ix0, iy0), (ix1, iy1), 255, 10)
+        new_sub = self.reveal_mask[ry0:ry1, rx0:rx1]
+        delta_u8 = np.bitwise_and(new_sub, np.bitwise_not(prev_sub))
+        return self.last_tip, (rx0, ry0, rx1, ry1), delta_u8
 
     def draw(
         self,
@@ -311,33 +391,98 @@ class TracedWatercolorArt:
             if progress >= 0.82 and not self.finished_ink:
                 self.reveal_mask[:, :] = 255
                 self.finished_ink = True
+                self._bgra[:, :, 0:3] = self.ink_bgr
+                self._bgra[:, :, 3] = 255
+                self._surf.mark_dirty()
             return None
         active_tip = None
         if progress < 0.82:
-            tip = self._advance_ink_to((progress / 0.82) * self.total_len)
+            tip, dirty_rect, _ = self._advance_ink_to((progress / 0.82) * self.total_len)
             if tip is not None:
                 active_tip = (tip[0], tip[1] - offset_y, INK)
-            wash_p = 0.0
+            if dirty_rect is not None:
+                rx0, ry0, rx1, ry1 = dirty_rect
+                self._bgra[ry0:ry1, rx0:rx1, 0:3] = np.where(
+                    (self.reveal_mask[ry0:ry1, rx0:rx1] > 0)[:, :, None],
+                    self.ink_bgr[ry0:ry1, rx0:rx1],
+                    255,
+                )
+                self._surf.mark_dirty_rectangle(rx0, ry0, rx1 - rx0, ry1 - ry0)
+                if rx0 < self._ink_bx0:
+                    self._ink_bx0 = rx0
+                if ry0 < self._ink_by0:
+                    self._ink_by0 = ry0
+                if rx1 > self._ink_bx1:
+                    self._ink_bx1 = rx1
+                if ry1 > self._ink_by1:
+                    self._ink_by1 = ry1
+            if self._ink_bx0 < self._ink_bx1 and self._ink_by0 < self._ink_by1:
+                ctx.save()
+                ctx.set_operator(cairo.OPERATOR_MULTIPLY)
+                ctx.set_source_surface(self._surf, self.x0, sy0)
+                ctx.rectangle(
+                    self.x0 + self._ink_bx0,
+                    sy0 + self._ink_by0,
+                    self._ink_bx1 - self._ink_bx0,
+                    self._ink_by1 - self._ink_by0,
+                )
+                ctx.fill()
+                ctx.restore()
+            return active_tip
         else:
             if not self.finished_ink:
                 self._advance_ink_to(self.total_len)
                 self.reveal_mask[:, :] = 255
                 self.finished_ink = True
+                self._bgra[:, :, 0:3] = self.ink_bgr
+                self._bgra[:, :, 3] = 255
+                self._surf.mark_dirty()
             wash_p = min(1.0, (progress - 0.82) / 0.18)
-
-        rkey = round(progress, 3)
-        if rkey != self._last_key:
-            self._last_key = rkey
-            if wash_p <= 0.0:
-                comp = np.where((self.reveal_mask > 0)[:, :, None], self.ink_bgr, 255)
-            elif wash_p >= 1.0:
-                comp = self.wash_bgr
-            else:
-                sw = np.clip((wash_p * 1.18 - self.wash_order) / 0.18, 0.0, 1.0)[:, :, None]
-                comp = (self.ink_bgr.astype(np.float32) * (1.0 - sw) + self.wash_bgr.astype(np.float32) * sw).astype(np.uint8)
-            self._bgra[:, :, 0:3] = comp
-            self._bgra[:, :, 3] = 255
-            self._surf.mark_dirty()
+            rkey = round(progress, 3)
+            if rkey != self._last_key:
+                self._last_key = rkey
+                n_wash = int(self._wash_ord_sorted.size)
+                if n_wash > 0:
+                    flat_bgra = self._bgra.reshape(-1, 4)
+                    if wash_p >= 1.0:
+                        if self._wash_done_idx < n_wash:
+                            s0 = self._wash_done_idx
+                            flat_bgra[self._wash_flat_idx[s0:], :3] = self._wash_bgr_sorted[s0:]
+                            xs = self._wash_x[s0:]
+                            ys = self._wash_y[s0:]
+                            rx0, ry0 = int(xs.min()), int(ys.min())
+                            rx1, ry1 = int(xs.max()) + 1, int(ys.max()) + 1
+                            self._surf.mark_dirty_rectangle(rx0, ry0, rx1 - rx0, ry1 - ry0)
+                            self._wash_done_idx = n_wash
+                    elif wash_p > 0.0:
+                        done_thresh = np.float32(wash_p * 1.18 - 0.18)
+                        active_thresh = np.float32(wash_p * 1.18)
+                        s0 = self._wash_done_idx
+                        idx_done = int(np.searchsorted(self._wash_ord_sorted, done_thresh, side="right"))
+                        if idx_done < s0:
+                            idx_done = s0
+                        idx_act = int(np.searchsorted(self._wash_ord_sorted, active_thresh, side="left"))
+                        if idx_act < idx_done:
+                            idx_act = idx_done
+                        if idx_done > s0:
+                            flat_bgra[self._wash_flat_idx[s0:idx_done], :3] = self._wash_bgr_sorted[s0:idx_done]
+                            self._wash_done_idx = idx_done
+                        if idx_act > idx_done:
+                            sw = np.clip(
+                                (active_thresh - self._wash_ord_sorted[idx_done:idx_act]) * np.float32(1.0 / 0.18),
+                                0.0,
+                                1.0,
+                            )[:, None]
+                            flat_bgra[self._wash_flat_idx[idx_done:idx_act], :3] = (
+                                self._wash_ink_f32_sorted[idx_done:idx_act]
+                                + self._wash_delta_f32_sorted[idx_done:idx_act] * sw
+                            ).astype(np.uint8)
+                        if idx_act > s0:
+                            xs = self._wash_x[s0:idx_act]
+                            ys = self._wash_y[s0:idx_act]
+                            rx0, ry0 = int(xs.min()), int(ys.min())
+                            rx1, ry1 = int(xs.max()) + 1, int(ys.max()) + 1
+                            self._surf.mark_dirty_rectangle(rx0, ry0, rx1 - rx0, ry1 - ry0)
 
         ctx.save()
         ctx.set_operator(cairo.OPERATOR_MULTIPLY)
