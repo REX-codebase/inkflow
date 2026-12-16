@@ -334,6 +334,238 @@ class TestStreamingGifEncoder(unittest.TestCase):
             src = inspect.getsource(cls.render_gif)
             self.assertNotIn("[2, 1, 0]", src, f"{cls.__name__}.render_gif still uses fancy indexing")
 
+    def test_bgra_dirty_crop_pixel_equivalence_with_add_rgb_frame(self):
+        """add_bgra_frame matches add_rgb_frame across holds, strokes, 256 colors, alpha edits, and in-place buffers."""
+        def _decode_all_frames(path):
+            frames = []
+            durations = []
+            with Image.open(path) as im:
+                for idx in range(im.n_frames):
+                    im.seek(idx)
+                    durations.append(im.info.get("duration", 0))
+                    frames.append(np.asarray(im.convert("RGB"), dtype=np.uint8).copy())
+            return frames, durations
+
+        def _build_sequence(h=64, w=80):
+            # Reference / base with rich colors for both 32-color and 256-color palettes
+            base = np.zeros((h, w, 4), dtype=np.uint8)
+            for r in range(16):
+                for c in range(16):
+                    idx = r * 16 + c
+                    y0, y1 = r * (h // 16), (r + 1) * (h // 16)
+                    x0, x1 = c * (w // 16), (c + 1) * (w // 16)
+                    base[y0:y1, x0:x1, 0] = idx
+                    base[y0:y1, x0:x1, 1] = (idx * 3) & 0xFF
+                    base[y0:y1, x0:x1, 2] = (idx * 7) & 0xFF
+            base[:, :, 3] = 255
+
+            seq = []
+            cur = base.copy()
+            # 0: initial frame
+            seq.append((cur.copy(), 60.0))
+            # 1: exact hold frame
+            seq.append((cur.copy(), 60.0))
+            # 2: alpha-only edit (must collapse like BGRX)
+            cur[:, :, 3] = 17
+            seq.append((cur.copy(), 60.0))
+            # 3: small incremental stroke + simultaneous alpha change elsewhere
+            cur[10:22, 15:30, :3] = [20, 40, 220]
+            cur[40:55, 50:70, 3] = 200
+            seq.append((cur.copy(), 60.0))
+            # 4: 1x1 single-pixel stroke
+            cur[3, 5, :3] = [250, 10, 10]
+            seq.append((cur.copy(), 60.0))
+            # 5: overlapping stroke (tests _written_frame is not mutated when patching _pending_frame)
+            cur[16:28, 20:36, :3] = [10, 210, 40]
+            seq.append((cur.copy(), 60.0))
+            # 6: hold after strokes
+            seq.append((cur.copy(), 80.0))
+            # 7: full-canvas pan (>75% dirty fallback)
+            cur = np.roll(cur, shift=7, axis=0)
+            seq.append((cur.copy(), 60.0))
+            # 8: small stroke after full-canvas fallback
+            cur[30:42, 10:25, :3] = [220, 180, 20]
+            seq.append((cur.copy(), 100.0))
+            return base, seq
+
+        base, seq = _build_sequence()
+        with tempfile.TemporaryDirectory() as tmp:
+            for colors in (32, 256):
+                ref_rgb = bgra_to_pil_rgb(base)
+                rgb_path = os.path.join(tmp, f"rgb_{colors}.gif")
+                bgra_path = os.path.join(tmp, f"bgra_{colors}.gif")
+
+                with StreamingGifWriter(rgb_path, ref_rgb, colors=colors, loop=0) as w_rgb:
+                    for frame, dur in seq:
+                        w_rgb.add_rgb_frame(bgra_to_pil_rgb(frame), duration_ms=dur)
+
+                # Reuse a single buffer mutated in place to verify private BGRA snapshot isolation
+                shared_buf = np.empty_like(base)
+                with StreamingGifWriter(bgra_path, ref_rgb, colors=colors, loop=0) as w_bgra:
+                    for frame, dur in seq:
+                        np.copyto(shared_buf, frame)
+                        w_bgra.add_bgra_frame(shared_buf, duration_ms=dur)
+                        # Clobber caller buffer immediately after add_bgra_frame returns
+                        shared_buf[:, :, :3] ^= 0xFF
+                    self.assertIsNotNone(w_bgra._pending_bgra)
+                # close() must release _pending_bgra
+                self.assertIsNone(w_bgra._pending_bgra)
+
+                self.assertEqual(w_bgra.input_frames, w_rgb.input_frames)
+                self.assertEqual(w_bgra.written_frames, w_rgb.written_frames)
+
+                rgb_frames, rgb_durs = _decode_all_frames(rgb_path)
+                bgra_frames, bgra_durs = _decode_all_frames(bgra_path)
+                self.assertEqual(len(bgra_frames), len(rgb_frames))
+                self.assertEqual(bgra_durs, rgb_durs)
+                for idx, (f_bgra, f_rgb) in enumerate(zip(bgra_frames, rgb_frames)):
+                    self.assertTrue(
+                        np.array_equal(f_bgra, f_rgb),
+                        f"Pixel mismatch at colors={colors}, frame={idx}",
+                    )
+
+            # Non-contiguous strided slice + palette-equivalent collapse test
+            padded = np.full((80, 100, 4), 240, dtype=np.uint8)
+            padded[:, :, 3] = 255
+            padded[20:30, 25:45, :3] = [10, 20, 200]
+            view0 = padded[10:70, 10:90, :]  # (60, 80, 4), non-contiguous
+            self.assertFalse(view0.flags["C_CONTIGUOUS"])
+            ref_small = bgra_to_pil_rgb(view0)
+
+            padded1 = padded.copy()
+            # Tiny 1-step change on flat background -> quantizes to same palette index with colors=2
+            padded1[12:18, 12:18, 0] = 239
+            view1 = padded1[10:70, 10:90, :]
+            padded2 = padded1.copy()
+            padded2[35:45, 40:55, :3] = [10, 20, 200]
+            view2 = padded2[10:70, 10:90, :]
+
+            rgb_nc = os.path.join(tmp, "nc_rgb.gif")
+            bgra_nc = os.path.join(tmp, "nc_bgra.gif")
+            with StreamingGifWriter(rgb_nc, ref_small, colors=2, loop=0) as w_rgb:
+                for v in (view0, view1, view2):
+                    w_rgb.add_rgb_frame(bgra_to_pil_rgb(v), duration_ms=50.0)
+            with StreamingGifWriter(bgra_nc, ref_small, colors=2, loop=0) as w_bgra:
+                for v in (view0, view1, view2):
+                    w_bgra.add_bgra_frame(v, duration_ms=50.0)
+
+            self.assertEqual(w_bgra.written_frames, w_rgb.written_frames)
+            f_bgra, d_bgra = _decode_all_frames(bgra_nc)
+            f_rgb, d_rgb = _decode_all_frames(rgb_nc)
+            self.assertEqual(d_bgra, d_rgb)
+            self.assertEqual(len(f_bgra), len(f_rgb))
+            for a, b in zip(f_bgra, f_rgb):
+                self.assertTrue(np.array_equal(a, b))
+
+    def test_mixed_add_bgra_frame_and_add_rgb_frame_sequence(self):
+        """Interleaving add_bgra_frame and add_rgb_frame on one writer matches pure add_rgb_frame output."""
+        def _decode_all_frames(path):
+            frames = []
+            durations = []
+            with Image.open(path) as im:
+                for idx in range(im.n_frames):
+                    im.seek(idx)
+                    durations.append(im.info.get("duration", 0))
+                    frames.append(np.asarray(im.convert("RGB"), dtype=np.uint8).copy())
+            return frames, durations
+
+        f0 = np.full((64, 80, 4), 245, dtype=np.uint8)
+        f0[:, :, 3] = 255
+        f1 = f0.copy()
+        f1[10:25, 12:32, :3] = [20, 40, 200]
+        f2 = f1.copy()
+        f2[30:45, 40:60, :3] = [190, 30, 30]
+        f3 = f2.copy()  # hold after RGB frame
+        f4 = f3.copy()
+        f4[48:58, 15:35, :3] = [30, 170, 50]
+
+        ref_rgb = bgra_to_pil_rgb(f4)
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_path = os.path.join(tmp, "pure_rgb.gif")
+            mix_path = os.path.join(tmp, "mixed.gif")
+
+            with StreamingGifWriter(ref_path, ref_rgb, colors=32, loop=0) as w_ref:
+                for fr in (f0, f1, f2, f3, f4):
+                    w_ref.add_rgb_frame(bgra_to_pil_rgb(fr), duration_ms=50.0)
+
+            with StreamingGifWriter(mix_path, ref_rgb, colors=32, loop=0) as w_mix:
+                w_mix.add_bgra_frame(f0, duration_ms=50.0)
+                self.assertIsNotNone(w_mix._pending_bgra)
+                w_mix.add_bgra_frame(f1, duration_ms=50.0)
+                # Direct add_rgb_frame must clear _pending_bgra
+                w_mix.add_rgb_frame(bgra_to_pil_rgb(f2), duration_ms=50.0)
+                self.assertIsNone(w_mix._pending_bgra)
+                # Next add_bgra_frame must refresh snapshot cleanly even if identical to f2
+                w_mix.add_bgra_frame(f3, duration_ms=50.0)
+                self.assertIsNotNone(w_mix._pending_bgra)
+                # Subsequent stroke uses refreshed snapshot
+                w_mix.add_bgra_frame(f4, duration_ms=50.0)
+
+            self.assertEqual(w_mix.input_frames, w_ref.input_frames)
+            self.assertEqual(w_mix.written_frames, w_ref.written_frames)
+            f_mix, d_mix = _decode_all_frames(mix_path)
+            f_ref, d_ref = _decode_all_frames(ref_path)
+            self.assertEqual(d_mix, d_ref)
+            self.assertEqual(len(f_mix), len(f_ref))
+            for a, b in zip(f_mix, f_ref):
+                self.assertTrue(np.array_equal(a, b))
+
+    def test_hold_and_small_stroke_skip_full_frame_quantize(self):
+        """Regression test: hold frames skip quantize completely and small strokes quantize only the dirty crop."""
+        h, w = 240, 320
+        base = np.full((h, w, 4), 240, dtype=np.uint8)
+        base[:, :, 3] = 255
+        stroke = base.copy()
+        stroke[100:130, 120:160, :3] = [15, 45, 210]
+        alpha_only = stroke.copy()
+        alpha_only[:, :, 3] = 64
+
+        ref_rgb = bgra_to_pil_rgb(stroke)
+        quantize_sizes = []
+        orig_quantize = Image.Image.quantize
+
+        def spy_quantize(self_img, *args, **kwargs):
+            quantize_sizes.append(self_img.size)
+            return orig_quantize(self_img, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "spy.gif")
+            with StreamingGifWriter(out, ref_rgb, colors=32, loop=0) as writer:
+                Image.Image.quantize = spy_quantize
+                try:
+                    # 1. First frame: must quantize full canvas
+                    writer.add_bgra_frame(base, duration_ms=50.0)
+                    self.assertEqual(quantize_sizes, [(w, h)])
+
+                    # 2. Hold frames: must NOT call quantize at all
+                    quantize_sizes.clear()
+                    writer.add_bgra_frame(base, duration_ms=50.0)
+                    writer.add_bgra_frame(base, duration_ms=50.0)
+                    self.assertEqual(quantize_sizes, [])
+
+                    # 3. Small 40x30 stroke: must quantize only the 40x30 dirty crop
+                    quantize_sizes.clear()
+                    writer.add_bgra_frame(stroke, duration_ms=50.0)
+                    self.assertEqual(quantize_sizes, [(40, 30)])
+
+                    # 4. Alpha-only change: must NOT call quantize at all
+                    quantize_sizes.clear()
+                    writer.add_bgra_frame(alpha_only, duration_ms=50.0)
+                    self.assertEqual(quantize_sizes, [])
+                finally:
+                    Image.Image.quantize = orig_quantize
+
+            # Also verify _abort releases _pending_bgra immediately
+            abort_out = os.path.join(tmp, "abort.gif")
+            writer_abort = StreamingGifWriter(abort_out, ref_rgb, colors=32, loop=0)
+            writer_abort.add_bgra_frame(base, duration_ms=50.0)
+            self.assertIsNotNone(writer_abort._pending_bgra)
+            writer_abort._abort()
+            self.assertIsNone(writer_abort._pending_bgra)
+            with self.assertRaises(ValueError):
+                writer_abort.add_bgra_frame(base, duration_ms=50.0)
+
+
 
 if __name__ == "__main__":
     unittest.main()
