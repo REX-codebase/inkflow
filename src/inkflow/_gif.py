@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import io
 import struct
+import sys
 from pathlib import Path
 from typing import BinaryIO, Optional, Tuple, Union
 
@@ -24,6 +25,7 @@ from PIL import Image, ImageChops
 _GIF89A_HEADER = b"GIF89a"
 _GIF_TRAILER = b"\x3B"
 _NETSCAPE_LOOP_PREFIX = b"\x21\xFF\x0BNETSCAPE2.0\x03\x01"
+_BGR_MASK_U32 = np.uint32(0x00FFFFFF if sys.byteorder == "little" else 0xFFFFFF00)
 
 
 def bgra_to_pil_rgb(bgra: np.ndarray) -> Image.Image:
@@ -31,6 +33,42 @@ def bgra_to_pil_rgb(bgra: np.ndarray) -> Image.Image:
     h, w = int(bgra.shape[0]), int(bgra.shape[1])
     buf = np.ascontiguousarray(bgra)
     return Image.frombytes("RGB", (w, h), memoryview(buf), "raw", "BGRX")
+
+
+def _find_bgra_dirty_bbox(
+    cur_bgra: np.ndarray,
+    prev_bgra: np.ndarray,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Return ``(left, top, right, bottom)`` where BGR channels differ, or ``None``.
+
+    Both inputs must be C-contiguous ``(H, W, 4)`` uint8 arrays of the same shape.
+    The fourth alpha byte is masked out to match ``BGRX`` conversion semantics.
+    """
+    h, w = int(cur_bgra.shape[0]), int(cur_bgra.shape[1])
+    if h == 0 or w == 0:
+        return None
+    cur_u32 = cur_bgra.view(np.uint32).reshape(h, w)
+    prev_u32 = prev_bgra.view(np.uint32).reshape(h, w)
+
+    neq = cur_u32 != prev_u32
+    row_any = neq.any(axis=1)
+    if not row_any.any():
+        return None
+
+    top = int(np.argmax(row_any))
+    bottom = h - int(np.argmax(row_any[::-1]))
+
+    sub_diff = ((cur_u32[top:bottom] ^ prev_u32[top:bottom]) & _BGR_MASK_U32) != 0
+    sub_row_any = sub_diff.any(axis=1)
+    if not sub_row_any.any():
+        return None
+
+    sub_top = int(np.argmax(sub_row_any))
+    sub_bottom = (bottom - top) - int(np.argmax(sub_row_any[::-1]))
+    col_any = sub_diff[sub_top:sub_bottom].any(axis=0)
+    left = int(np.argmax(col_any))
+    right = w - int(np.argmax(col_any[::-1]))
+    return (left, top + sub_top, right, top + sub_bottom)
 
 
 def _extract_lzw_payload(single_frame_gif: bytes) -> bytes:
@@ -156,6 +194,7 @@ class StreamingGifWriter:
         # Streaming state: only two quantized frames alive at any time
         self._written_frame: Optional[Image.Image] = None
         self._pending_frame: Optional[Image.Image] = None
+        self._pending_bgra: Optional[np.ndarray] = None
         self._pending_bbox: Optional[Tuple[int, int, int, int]] = None
         self._pending_ms: float = 0.0
         self._carry_ms: float = 0.0
@@ -174,11 +213,74 @@ class StreamingGifWriter:
 
     def add_bgra_frame(self, bgra: np.ndarray, duration_ms: float) -> None:
         """Convert a BGRA frame via ``BGRX``, quantize, and stream into the GIF."""
-        rgb = bgra_to_pil_rgb(bgra)
+        if self._closed:
+            raise ValueError("Cannot add frames to a closed StreamingGifWriter")
+        if bgra.ndim != 3 or bgra.shape[2] != 4:
+            raise ValueError(f"Expected (H, W, 4) BGRA array, got shape {bgra.shape}")
+        h, w = int(bgra.shape[0]), int(bgra.shape[1])
+        if (w, h) != (self.width, self.height):
+            raise ValueError(
+                f"Frame size {(w, h)} does not match GIF canvas {(self.width, self.height)}"
+            )
+
+        bgra_contig = np.ascontiguousarray(bgra, dtype=np.uint8)
+
+        # First frame or snapshot invalidated by direct add_rgb_frame: quantize full frame
+        if self._pending_frame is None or self._pending_bgra is None:
+            rgb = bgra_to_pil_rgb(bgra_contig)
+            try:
+                self._ingest_rgb_frame(rgb, duration_ms=duration_ms)
+            finally:
+                del rgb
+            self._pending_bgra = np.array(bgra_contig, copy=True)
+            return
+
+        dirty_box = _find_bgra_dirty_bbox(bgra_contig, self._pending_bgra)
+        if dirty_box is None:
+            # Identical BGR pixels (or alpha-only edits): collapse without converting/quantizing
+            self.input_frames += 1
+            self._pending_ms += float(duration_ms)
+            return
+
+        left, top, right, bottom = dirty_box
+        # Fall back to full-frame quantization when > 75% of the canvas changed
+        if (right - left) * (bottom - top) * 4 > self.width * self.height * 3:
+            rgb = bgra_to_pil_rgb(bgra_contig)
+            try:
+                changed = self._ingest_rgb_frame(rgb, duration_ms=duration_ms)
+            finally:
+                del rgb
+            if changed:
+                np.copyto(self._pending_bgra, bgra_contig)
+            return
+
+        # Quantize only the dirty crop and verify against the pending quantized crop
+        crop_rgb = bgra_to_pil_rgb(bgra_contig[top:bottom, left:right])
         try:
-            self.add_rgb_frame(rgb, duration_ms=duration_ms)
+            q_crop = crop_rgb.quantize(palette=self._palette_img, dither=Image.Dither.NONE)
         finally:
-            del rgb
+            del crop_rgb
+
+        self.input_frames += 1
+        prev_crop = self._pending_frame.crop(dirty_box)
+        crop_diff = ImageChops.difference(q_crop, prev_crop).getbbox()
+        if crop_diff is None:
+            # Palette-equivalent change: collapse duration without flushing
+            self._pending_ms += float(duration_ms)
+            return
+
+        dl, dt, dr, db = crop_diff
+        exact_bbox = (left + dl, top + dt, left + dr, top + db)
+
+        # Flush pending frame, then copy before patching so _written_frame is never mutated
+        self._flush_pending()
+        new_pending = self._pending_frame.copy()
+        new_pending.paste(q_crop, (left, top))
+        self._written_frame = self._pending_frame
+        self._pending_frame = new_pending
+        self._pending_bbox = exact_bbox
+        self._pending_ms = float(duration_ms)
+        self._pending_bgra[top:bottom, left:right] = bgra_contig[top:bottom, left:right]
 
     def add_rgb_frame(self, rgb: Image.Image, duration_ms: float) -> None:
         """Quantize a PIL RGB frame against the shared palette and stream into the GIF."""
@@ -188,7 +290,15 @@ class StreamingGifWriter:
             raise ValueError(
                 f"Frame size {rgb.size} does not match GIF canvas {(self.width, self.height)}"
             )
+        self._pending_bgra = None
+        self._ingest_rgb_frame(rgb, duration_ms=duration_ms)
 
+    def _ingest_rgb_frame(self, rgb: Image.Image, duration_ms: float) -> bool:
+        """Quantize a full PIL RGB frame and update pending/written state.
+
+        Returns ``True`` when the pending frame was initialized or replaced, or
+        ``False`` when the frame collapsed into the existing pending frame.
+        """
         q = rgb.quantize(palette=self._palette_img, dither=Image.Dither.NONE)
         self.input_frames += 1
 
@@ -196,13 +306,13 @@ class StreamingGifWriter:
             self._pending_frame = q
             self._pending_bbox = None
             self._pending_ms = float(duration_ms)
-            return
+            return True
 
         diff_bbox = ImageChops.difference(q, self._pending_frame).getbbox()
         if diff_bbox is None:
             # Consecutive identical frame: collapse by summing duration
             self._pending_ms += float(duration_ms)
-            return
+            return False
 
         # Flush the pending frame before advancing
         self._flush_pending()
@@ -210,6 +320,7 @@ class StreamingGifWriter:
         self._pending_frame = q
         self._pending_bbox = diff_bbox
         self._pending_ms = float(duration_ms)
+        return True
 
     def extend_last_frame(self, extra_ms: float) -> None:
         """Add ``extra_ms`` to the currently pending (final) frame duration."""
@@ -280,6 +391,7 @@ class StreamingGifWriter:
         finally:
             self._fh = None
             self._pending_frame = None
+            self._pending_bgra = None
             self._written_frame = None
             self._closed = True
 
@@ -293,5 +405,6 @@ class StreamingGifWriter:
         finally:
             self._fh = None
             self._pending_frame = None
+            self._pending_bgra = None
             self._written_frame = None
             self._closed = True
