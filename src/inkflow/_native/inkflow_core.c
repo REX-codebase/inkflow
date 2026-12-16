@@ -994,15 +994,33 @@ INKFLOW_API void inkflow_fill_polygon_mask(
     uint32_t mode,
     uint32_t rgba,
     float progress,
+    float sweep_ux,
+    float sweep_uy,
     uint64_t *dirty_bits,
-    int32_t num_words
+    int32_t num_words,
+    float *out_tx,
+    float *out_ty,
+    int32_t *out_has
 ) {
+    if (out_has) *out_has = 0;
     if (!dst_bgra || !poly_x || !poly_y || W <= 0 || H <= 0 || n_verts < 3) return;
     if (mode == 0u && !paper_origin) return;
     float p = clampf(progress, 0.0f, 1.0f);
     if (p <= 0.001f) return;
 
+    float ux = sweep_ux;
+    float uy = sweep_uy;
+    float ulen = hypotf(ux, uy);
+    if (ulen < 1e-5f) {
+        ux = 0.92718385f; /* cos(22 deg) */
+        uy = 0.37460659f; /* sin(22 deg) */
+    } else {
+        ux /= ulen;
+        uy /= ulen;
+    }
+
     float min_fx = 1e9f, min_fy = 1e9f, max_fx = -1e9f, max_fy = -1e9f;
+    float s_min = 1e30f, s_max = -1e30f;
     for (int32_t i = 0; i < n_verts; ++i) {
         float x = poly_x[i];
         float y = poly_y[i];
@@ -1010,6 +1028,9 @@ INKFLOW_API void inkflow_fill_polygon_mask(
         if (x > max_fx) max_fx = x;
         if (y < min_fy) min_fy = y;
         if (y > max_fy) max_fy = y;
+        float sv = x * ux + y * uy;
+        if (sv < s_min) s_min = sv;
+        if (sv > s_max) s_max = sv;
     }
 
     int32_t bx0 = clampi((int32_t)floorf(min_fx), 0, W);
@@ -1023,8 +1044,77 @@ INKFLOW_API void inkflow_fill_polygon_mask(
     uint8_t sb = (uint8_t)((rgba >> 16) & 0xFFu);
     uint32_t base_a = (rgba >> 24) & 0xFFu;
     if (mode == 0u && base_a == 0u) base_a = 255u;
-    uint32_t eff_a = (uint32_t)((float)base_a * p + 0.5f);
-    if (eff_a == 0u) return;
+    if (base_a == 0u) return;
+
+    float span = s_max - s_min;
+    int32_t use_sweep = (p < 0.999f && span >= 1e-3f) ? 1 : 0;
+    float feather = 1.0f;
+    float head = s_max + 1.0f;
+    float inv_feather = 1.0f;
+    if (use_sweep) {
+        feather = clampf(span * 0.14f, 8.0f, 28.0f);
+        head = s_min + p * (span + feather);
+        inv_feather = 1.0f / feather;
+    }
+
+    if (out_tx && out_ty && out_has) {
+        float s_tip = clampf(s_min + p * span, s_min, s_max);
+        float px_perp = -uy;
+        float py_perp = ux;
+        int32_t hit_count = 0;
+        float min_perp = 1e30f, max_perp = -1e30f;
+        float min_ix = 0.0f, min_iy = 0.0f;
+        float max_ix = 0.0f, max_iy = 0.0f;
+        for (int32_t i = 0, j = n_verts - 1; i < n_verts; j = i++) {
+            float x0 = poly_x[j], y0 = poly_y[j];
+            float x1 = poly_x[i], y1 = poly_y[i];
+            float s0 = x0 * ux + y0 * uy;
+            float s1 = x1 * ux + y1 * uy;
+            if ((s0 <= s_tip && s1 >= s_tip) || (s1 <= s_tip && s0 >= s_tip)) {
+                float ds = s1 - s0;
+                float ix, iy;
+                if (fabsf(ds) > 1e-6f) {
+                    float t = (s_tip - s0) / ds;
+                    ix = x0 + t * (x1 - x0);
+                    iy = y0 + t * (y1 - y0);
+                } else {
+                    ix = 0.5f * (x0 + x1);
+                    iy = 0.5f * (y0 + y1);
+                }
+                float pv = ix * px_perp + iy * py_perp;
+                if (hit_count == 0 || pv < min_perp) {
+                    min_perp = pv;
+                    min_ix = ix;
+                    min_iy = iy;
+                }
+                if (hit_count == 0 || pv > max_perp) {
+                    max_perp = pv;
+                    max_ix = ix;
+                    max_iy = iy;
+                }
+                ++hit_count;
+            }
+        }
+        if (hit_count > 0) {
+            *out_tx = 0.5f * (min_ix + max_ix);
+            *out_ty = 0.5f * (min_iy + max_iy);
+            *out_has = 1;
+        } else {
+            float best_d = 1e30f;
+            float bx = poly_x[0], by = poly_y[0];
+            for (int32_t i = 0; i < n_verts; ++i) {
+                float d = fabsf((poly_x[i] * ux + poly_y[i] * uy) - s_tip);
+                if (d < best_d) {
+                    best_d = d;
+                    bx = poly_x[i];
+                    by = poly_y[i];
+                }
+            }
+            *out_tx = bx;
+            *out_ty = by;
+            *out_has = 1;
+        }
+    }
 
     int32_t max_nodes = n_verts + 4;
     float stack_nodes[256];
@@ -1089,9 +1179,17 @@ INKFLOW_API void inkflow_fill_polygon_mask(
 
         uint8_t *drow = dst_bgra + (size_t)y * stride;
         const uint8_t *prow = paper_origin ? (paper_origin + (size_t)y * stride) : NULL;
+        float row_s_base = ((float)y + 0.5f) * uy + ((float)bx0 + 0.5f) * ux;
         for (int32_t lx = 0; lx < bw; ++lx) {
             uint32_t cov = cov_row[lx];
             if (cov == 0u) continue;
+            uint32_t eff_a = base_a;
+            if (use_sweep) {
+                float s_px = row_s_base + (float)lx * ux;
+                float sweep = clampf((head - s_px) * inv_feather, 0.0f, 1.0f);
+                eff_a = (uint32_t)((float)base_a * sweep + 0.5f);
+                if (eff_a == 0u) continue;
+            }
             uint32_t a = (cov * eff_a + 127u) / 255u;
             if (a == 0u) continue;
             int32_t x = bx0 + lx;

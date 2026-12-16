@@ -20,8 +20,8 @@ def _norm_items(raw_items: List[RawItem]) -> List[RawItem]:
     for kind, payload in raw_items:
         if kind == "poly" and isinstance(payload, tuple):
             pts, col, alpha = payload[0], payload[1], payload[2]
-            mode = payload[3] if len(payload) > 3 else ("multiply" if alpha < 0.35 else "alpha_over")
-            out.append(("poly", {"pts": pts, "color": col, "alpha": float(alpha), "mode": mode}))
+            mode = payload[3] if len(payload) > 3 else "multiply"
+            out.append(("poly", {"pts": pts, "color": col, "alpha": float(alpha), "mode": mode, "role": "wash"}))
         elif kind == "strokes":
             sts = []
             for st in payload:
@@ -29,9 +29,22 @@ def _norm_items(raw_items: List[RawItem]) -> List[RawItem]:
                     sts.append(st)
                 else:
                     sts.append({"pts": st[0], "color": st[1], "width": float(st[2])})
-            out.append(("strokes", sts))
+            if sts:
+                out.append(("strokes", sts))
         else:
             out.append((kind, payload))
+    return out
+
+
+def _tag_strokes(strokes: Sequence[Any], role: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for st in strokes:
+        if isinstance(st, dict):
+            d = dict(st)
+            d.setdefault("role", role)
+            out.append(d)
+        else:
+            out.append({"pts": st[0], "color": st[1], "width": float(st[2]), "role": role})
     return out
 
 
@@ -166,40 +179,43 @@ class PaperMap3D:
         return (self.cx, self.cy)
 
     def build_items(self) -> List[RawItem]:
-        """Return ordered InkFlow scene items: cast shadow, extruded cardstock edge, fill, and hand-inked border."""
+        """Return ordered InkFlow scene items: hand-inked border, multiply washes/shadow, and internal relief."""
         top_pts = [self.project(nx, ny) for nx, ny in self.norm_poly]
         ex = self.extrude_px * 0.45
         ey = self.extrude_px
 
-        # 1. Soft cast shadow offset underneath cardstock
+        # Extruded cardstock thickness silhouette & cast shadow
         sh_pts = [(x + ex * 1.9, y + ey * 1.55) for x, y in top_pts]
-        # 2. Cardstock extruded thickness silhouette (shifted down-right)
         edge_pts = [(x + ex, y + ey) for x, y in top_pts]
 
-        items: List[RawItem] = [
-            ("poly", (sh_pts, (0.18, 0.16, 0.14), 0.16)),
-            ("poly", (edge_pts, self.edge_color, 0.92)),
-            ("poly", (top_pts, self.fill_color, 0.95)),
-        ]
-
-        # 3. Hand-wobbled outer border stroke + subtle rim highlight
+        # 1. Hand-wobbled outer border stroke + extruded rim outline (drawn BEFORE washes)
         closed = top_pts + [top_pts[0]]
         border_wob = add_hand_wobble(closed, amp=1.4, seed=self.seed)
         edge_closed = edge_pts + [edge_pts[0]]
         rim_wob = add_hand_wobble(edge_closed, amp=1.0, seed=self.seed + 7)
-        strokes: List[Tuple[List[Point], Color, float]] = [
+        outline_strokes: List[Any] = [
             (rim_wob, SEPIA, 1.8),
             (border_wob, self.border_color, 2.8),
         ]
 
-        # 4. Subtle internal relief lines (e.g. Himalayan ridge + Ganges for India)
+        items: List[RawItem] = [
+            ("strokes", _tag_strokes(outline_strokes, "outline")),
+            # 2. Multiply washes & cast shadow
+            ("poly", (sh_pts, (0.18, 0.16, 0.14), 0.16, "multiply")),
+            ("poly", (edge_pts, self.edge_color, 0.92, "multiply")),
+            ("poly", (top_pts, self.fill_color, 0.95, "multiply")),
+        ]
+
+        # 3. Subtle internal relief lines (e.g. Himalayan ridge + Ganges for India)
         if self.region == "india":
             himalaya = [self.project(nx, ny) for nx, ny in [(-0.18, -0.78), (0.05, -0.68), (0.34, -0.50), (0.64, -0.44)]]
             ganges = [self.project(nx, ny) for nx, ny in [(-0.08, -0.46), (0.14, -0.34), (0.32, -0.22), (0.44, -0.10)]]
-            strokes.append((add_hand_wobble(himalaya, amp=2.2, seed=self.seed + 13), SEPIA, 2.2))
-            strokes.append((add_hand_wobble(ganges, amp=1.8, seed=self.seed + 19), TEAL, 1.8))
+            relief_strokes: List[Any] = [
+                (add_hand_wobble(himalaya, amp=2.2, seed=self.seed + 13), SEPIA, 2.2),
+                (add_hand_wobble(ganges, amp=1.8, seed=self.seed + 19), TEAL, 1.8),
+            ]
+            items.append(("strokes", _tag_strokes(relief_strokes, "detail")))
 
-        items.append(("strokes", strokes))
         return _norm_items(items)
 
 
@@ -276,19 +292,19 @@ def build_map_pin_items(
     head_poly = [(float(hx + r * math.cos(a)), float(hy + r * math.sin(a))) for a in ang]
     sh_poly = [(x + 12.0, y + 4.0), (x + 22.0, y - 2.0), (x + 16.0, y + 7.0), (x, y + 2.0)]
 
-    items: List[RawItem] = [
-        ("poly", (sh_poly, (0.15, 0.14, 0.13), 0.22)),
-        ("poly", (head_poly, color, 0.96)),
-    ]
-    strokes: List[Tuple[List[Point], Color, float]] = [
+    outline_strokes: List[Any] = [
         ([(x, y), (hx, hy)], (0.28, 0.28, 0.30), 2.4),
         (head_poly + [head_poly[0]], INK, 1.8),
     ]
+    items: List[RawItem] = [
+        ("strokes", _tag_strokes(outline_strokes, "outline")),
+        ("poly", (sh_poly, (0.15, 0.14, 0.13), 0.22, "multiply")),
+        ("poly", (head_poly, color, 0.96, "multiply")),
+    ]
     if label:
-        strokes.extend(
-            build_handwriting_strokes(label, x=x + 18.0, y=y - 26.0, size=23.0, color=label_color, width=2.0, seed=seed)
-        )
-    items.append(("strokes", strokes))
+        label_strokes = build_handwriting_strokes(label, x=x + 18.0, y=y - 26.0, size=23.0, color=label_color, width=2.0, seed=seed)
+        if label_strokes:
+            items.append(("strokes", _tag_strokes(label_strokes, "text")))
     return _norm_items(items)
 
 
@@ -316,12 +332,14 @@ def build_popup_landmark_items(
         (cx + 0.68 * s, crease_y + 0.22 * s),
         (cx - 0.34 * s, crease_y + 0.22 * s),
     ]
-    items.append(("poly", (sh_poly, (0.16, 0.15, 0.14), 0.16)))
-
-    strokes: List[Tuple[List[Point], Color, float]] = [
+    outline_strokes: List[Any] = [
         # Fold crease score line
         (hand_line_stroke((cx - 0.68 * s, crease_y), (cx + 0.68 * s, crease_y), color=SEPIA, width=1.6, seed=seed)[0]),
     ]
+    wash_items: List[RawItem] = [
+        ("poly", (sh_poly, (0.16, 0.15, 0.14), 0.16, "multiply")),
+    ]
+    detail_strokes: List[Any] = []
 
     if k == "ship":
         # Classic East India trading sailing ship cutout
@@ -343,13 +361,17 @@ def build_popup_landmark_items(
             (cx + 0.32 * s, crease_y - 0.48 * s),
             (cx + 0.26 * s, crease_y - 0.18 * s),
         ]
-        items.append(("poly", (hull, (0.72, 0.56, 0.40), 0.88)))
-        items.append(("poly", (sail1, fill_color, 0.94)))
-        items.append(("poly", (sail2, fill_color, 0.94)))
-        strokes.extend([
+        outline_strokes.extend([
             (add_hand_wobble(hull + [hull[0]], amp=1.3, seed=seed + 1), color, 2.6),
             (add_hand_wobble(sail1 + [sail1[0]], amp=1.2, seed=seed + 2), color, 2.3),
             (add_hand_wobble(sail2 + [sail2[0]], amp=1.2, seed=seed + 3), color, 2.3),
+        ])
+        wash_items.extend([
+            ("poly", (hull, (0.72, 0.56, 0.40), 0.88, "multiply")),
+            ("poly", (sail1, fill_color, 0.94, "multiply")),
+            ("poly", (sail2, fill_color, 0.94, "multiply")),
+        ])
+        detail_strokes.extend([
             ([(cx - 0.08 * s, crease_y - 0.16 * s), (cx - 0.08 * s, crease_y - 0.78 * s)], color, 2.6),
             ([(cx + 0.16 * s, crease_y - 0.16 * s), (cx + 0.16 * s, crease_y - 0.66 * s)], color, 2.4),
             # Red pennant flag
@@ -368,12 +390,14 @@ def build_popup_landmark_items(
             (cx + 0.40 * s, crease_y),
             (cx - 0.40 * s, crease_y),
         ]
-        items.append(("poly", (block, (0.76, 0.60, 0.44), 0.90)))
-        items.append(("poly", (head, (0.64, 0.44, 0.30), 0.92)))
-        strokes.extend([
+        outline_strokes.extend([
             (add_hand_wobble(block + [block[0]], amp=1.0, seed=seed + 1), color, 2.6),
             (add_hand_wobble(head + [head[0]], amp=1.1, seed=seed + 2), color, 2.6),
             ([(cx + 0.02 * s, crease_y - 0.46 * s), (cx + 0.44 * s, crease_y - 0.16 * s)], color, 4.2),
+        ])
+        wash_items.extend([
+            ("poly", (block, (0.76, 0.60, 0.44), 0.90, "multiply")),
+            ("poly", (head, (0.64, 0.44, 0.30), 0.92, "multiply")),
         ])
     else:
         # Default: tiered ancient temple / monument silhouette
@@ -394,19 +418,23 @@ def build_popup_landmark_items(
             (cx + 0.34 * s, crease_y - 0.24 * s),
             (cx + 0.42 * s, crease_y),
         ]
-        items.append(("poly", (body_poly, fill_color, 0.94)))
-        strokes.append((add_hand_wobble(body_poly + [body_poly[0]], amp=1.2, seed=seed + 1), color, 2.6))
+        outline_strokes.append((add_hand_wobble(body_poly + [body_poly[0]], amp=1.2, seed=seed + 1), color, 2.6))
+        wash_items.append(("poly", (body_poly, fill_color, 0.94, "multiply")))
         for (_, y0, _, y1) in tiers[:3]:
             w_f = 0.34 + 0.25 * y1
-            strokes.append(([(cx - w_f * s, crease_y + y1 * s), (cx + w_f * s, crease_y + y1 * s)], SEPIA, 1.8))
+            detail_strokes.append(([(cx - w_f * s, crease_y + y1 * s), (cx + w_f * s, crease_y + y1 * s)], SEPIA, 1.8))
         # Arched doorway
         door = [(cx - 0.10 * s, crease_y), (cx - 0.10 * s, crease_y - 0.18 * s), (cx, crease_y - 0.24 * s), (cx + 0.10 * s, crease_y - 0.18 * s), (cx + 0.10 * s, crease_y)]
-        strokes.append((door, accent, 2.4))
+        detail_strokes.append((door, accent, 2.4))
+
+    items.append(("strokes", _tag_strokes(outline_strokes, "outline")))
+    items.extend(wash_items)
+    if detail_strokes:
+        items.append(("strokes", _tag_strokes(detail_strokes, "detail")))
 
     if label:
         lw = measure_line_width(label, size=24.0)
-        strokes.extend(
-            build_handwriting_strokes(label, x=cx - 0.5 * lw, y=crease_y + 18.0, size=24.0, color=color, width=2.1, seed=seed + 9)
-        )
-    items.append(("strokes", strokes))
+        label_strokes = build_handwriting_strokes(label, x=cx - 0.5 * lw, y=crease_y + 18.0, size=24.0, color=color, width=2.1, seed=seed + 9)
+        if label_strokes:
+            items.append(("strokes", _tag_strokes(label_strokes, "text")))
     return _norm_items(items)

@@ -285,11 +285,12 @@ def polyhedron_items(
     """Compile a 3D polyhedron into InkFlow ``schedule_sequential()`` items.
 
     Emits:
-      1. Soft parallel cast shadow polygon on the ruled paper (``MODE_MULTIPLY``)
-      2. Translucent multiply watercolor face washes for lit front faces
-      3. Crimson dashed hidden back-edges
-      4. Depth-weighted solid front & bold `1.35x` silhouette ink edges
-      5. Clipped fountain-pen cross-hatching proportional to ``1 - dot(N, L)``
+      1. Optional invisible rag-paper occlusion mask (``MODE_PAPER_COPY``, ``animate=False``)
+      2. Crimson dashed hidden back-edges (``role="outline"``)
+      3. Depth-weighted solid front & bold ``1.35x`` silhouette ink edges (``role="outline"``)
+      4. Translucent multiply watercolor face washes for lit front faces (``role="wash"``)
+      5. Soft parallel cast shadow polygon on the ruled paper (``MODE_MULTIPLY``, ``role="wash"``)
+      6. Clipped fountain-pen cross-hatching proportional to ``1 - dot(N, L)`` (``role="hatch"``)
     """
     L = _norm3(light_dir)
     proj = [cam.project(*v) for v in vertices]
@@ -316,7 +317,60 @@ def polyhedron_items(
 
     items: List[SceneItemSpec] = []
 
-    # 1. Grounded cast shadow (project vertices onto y_floor = min_y, offset right-down)
+    # 1. Opaque rag-paper occlusion mask on visible front faces (bakes cleanly without fake brush stroke)
+    if opaque_faces:
+        occ_polys = [
+            {
+                "pts": [(proj[idx][0], proj[idx][1]) for idx in f],
+                "mode": "paper_copy",
+                "alpha": 1.0,
+                "animate": False,
+                "role": "mask",
+            }
+            for fi, f in enumerate(faces)
+            if face_vis[fi]
+        ]
+        if occ_polys:
+            items.append(("poly", occ_polys, 0.05))
+
+    # 2. Edge classification: hidden back edges vs front & silhouette edges (drawn BEFORE washes)
+    back_strokes: List[Dict[str, Any]] = []
+    front_strokes: List[Dict[str, Any]] = []
+    for ei, ((u, v), flist) in enumerate(edge_faces.items()):
+        p0 = (proj[u][0], proj[u][1])
+        p1 = (proj[v][0], proj[v][1])
+        z_mid = 0.5 * (proj[u][2] + proj[v][2])
+        wz = cam.depth_width(z_mid, w_base)
+        vis_flags = [face_vis[fi] for fi in flist]
+        if any(vis_flags):
+            is_sil = (len(vis_flags) >= 2) and (not all(vis_flags))
+            w_eff = wz * (1.35 if is_sil else 1.0)
+            for st in hand_line_stroke(p0, p1, color=ink_color, width=w_eff, seed=seed + ei * 5):
+                st["role"] = "outline"
+                front_strokes.append(st)
+        else:
+            for st in dashed_stroke(p0, p1, dash=8.0, gap=6.0, color=hidden_color, width=wz * 0.72, seed=seed + ei * 11):
+                st["role"] = "outline"
+                back_strokes.append(st)
+
+    if back_strokes:
+        items.append(("strokes", back_strokes, 0.85))
+    if front_strokes:
+        items.append(("strokes", front_strokes, 1.8))
+
+    # 3. Translucent multiply watercolor washes on visible faces
+    if wash_color is not None:
+        wash_polys = []
+        for fi, f in enumerate(faces):
+            if not face_vis[fi]:
+                continue
+            pts2d = [(proj[idx][0], proj[idx][1]) for idx in f]
+            shade = 0.22 + 0.32 * (1.0 - face_nl[fi])
+            wash_polys.append({"pts": pts2d, "mode": "multiply", "color": wash_color, "alpha": shade, "role": "wash"})
+        if wash_polys:
+            items.append(("poly", wash_polys, 0.45))
+
+    # 4. Grounded cast shadow (project vertices onto y_floor = min_y, offset right-down)
     if cast_shadow:
         min_y = min(v[1] for v in vertices)
         sh_pts = []
@@ -329,54 +383,9 @@ def polyhedron_items(
         # Convex hull (Monotone chain) for clean cast shadow polygon
         sh_pts = _convex_hull_2d(sh_pts)
         if len(sh_pts) >= 3:
-            items.append(("poly", {"pts": sh_pts, "mode": "multiply", "color": shadow_color, "alpha": 0.22}, 0.35))
+            items.append(("poly", {"pts": sh_pts, "mode": "multiply", "color": shadow_color, "alpha": 0.22, "role": "wash"}, 0.35))
 
-    # 2. Opaque rag-paper occlusion mask on visible front faces (prevents turntable/background bleed-through)
-    if opaque_faces:
-        occ_polys = [
-            {"pts": [(proj[idx][0], proj[idx][1]) for idx in f], "mode": "paper_copy", "alpha": 1.0}
-            for fi, f in enumerate(faces)
-            if face_vis[fi]
-        ]
-        if occ_polys:
-            items.append(("poly", occ_polys, 0.15))
-
-    # 3. Translucent multiply watercolor washes on visible faces
-    if wash_color is not None:
-        wash_polys = []
-        for fi, f in enumerate(faces):
-            if not face_vis[fi]:
-                continue
-            pts2d = [(proj[idx][0], proj[idx][1]) for idx in f]
-            shade = 0.22 + 0.32 * (1.0 - face_nl[fi])
-            wash_polys.append({"pts": pts2d, "mode": "multiply", "color": wash_color, "alpha": shade})
-        if wash_polys:
-            items.append(("poly", wash_polys, 0.45))
-
-    # 3. Edge classification: hidden back edges vs front & silhouette edges
-    back_strokes: List[Dict[str, Any]] = []
-    front_strokes: List[Dict[str, Any]] = []
-    for ei, ((u, v), flist) in enumerate(edge_faces.items()):
-        p0 = (proj[u][0], proj[u][1])
-        p1 = (proj[v][0], proj[v][1])
-        z_mid = 0.5 * (proj[u][2] + proj[v][2])
-        wz = cam.depth_width(z_mid, w_base)
-        vis_flags = [face_vis[fi] for fi in flist]
-        if any(vis_flags):
-            is_sil = (len(vis_flags) >= 2) and (not all(vis_flags))
-            w_eff = wz * (1.35 if is_sil else 1.0)
-            front_strokes.extend(hand_line_stroke(p0, p1, color=ink_color, width=w_eff, seed=seed + ei * 5))
-        else:
-            back_strokes.extend(
-                dashed_stroke(p0, p1, dash=8.0, gap=6.0, color=hidden_color, width=wz * 0.72, seed=seed + ei * 11)
-            )
-
-    if back_strokes:
-        items.append(("strokes", back_strokes, 0.85))
-    if front_strokes:
-        items.append(("strokes", front_strokes, 1.8))
-
-    # 4. Pen cross-hatching on shaded visible faces
+    # 5. Pen cross-hatching on shaded visible faces (brisk hatch role)
     if hatch:
         hatch_strokes: List[Dict[str, Any]] = []
         for fi, f in enumerate(faces):
@@ -387,17 +396,17 @@ def polyhedron_items(
                 continue
             pts2d = [(proj[idx][0], proj[idx][1]) for idx in f]
             spacing = 15.0 + (6.8 - 15.0) * darkness
-            hatch_strokes.extend(
-                hatch_polygon_strokes(
-                    pts2d,
-                    spacing_px=spacing,
-                    angle_deg=38.0 + (fi % 3) * 14.0,
-                    color=ink_color,
-                    width=1.1,
-                    cross=(darkness > 0.62),
-                    seed=seed + fi * 31,
-                )
-            )
+            for st in hatch_polygon_strokes(
+                pts2d,
+                spacing_px=spacing,
+                angle_deg=38.0 + (fi % 3) * 14.0,
+                color=ink_color,
+                width=1.1,
+                cross=(darkness > 0.62),
+                seed=seed + fi * 31,
+            ):
+                st["role"] = "hatch"
+                hatch_strokes.append(st)
         if hatch_strokes:
             items.append(("strokes", hatch_strokes, 1.15))
 
