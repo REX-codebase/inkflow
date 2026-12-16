@@ -4,6 +4,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest import mock
 
 from inkflow import RoastCanvas, WebpageCanvas, ingest_html, ingest_url
 from inkflow.cli import main as cli_main
-from inkflow.ingest import _render_via_playwright, validate_url
+from inkflow.ingest import _DNS_CACHE_TTL_S, _DNS_VALIDATION_CACHE, _render_via_playwright, validate_url
 
 
 def _playwright_chromium_available() -> bool:
@@ -453,6 +454,340 @@ class TestPlaywrightRequestInterception(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cli_main(["annotate", f"http://127.0.0.1:{self.port}/", "--script", str(script_path), "-o", out_path])
             self.assertEqual(self.hits, [])
+
+
+class TestDnsValidationCacheUnit(unittest.TestCase):
+    """Unit and security regression tests for the per-session short-TTL DNS validation cache."""
+
+    _PUBLIC_ADDRS = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+    ]
+
+    def _run_ingest_url_with_fake_playwright(self, entry_url, route_specs):
+        import cv2
+        import numpy as np
+
+        ok, png_buf = cv2.imencode(".png", np.full((32, 32, 3), 255, dtype=np.uint8))
+        assert ok
+        png_bytes = png_buf.tobytes()
+
+        main_frame = object()
+        aborted = []
+        fulfilled = []
+
+        class _FakeReq:
+            def __init__(self, req_url, is_nav):
+                self.url = req_url
+                self.method = "GET"
+                self.frame = main_frame if is_nav else object()
+                self._is_nav = is_nav
+
+            def is_navigation_request(self):
+                return self._is_nav
+
+        class _FakeRoute:
+            def __init__(self, req_url, is_nav, responses):
+                self.request = _FakeReq(req_url, is_nav)
+                self._responses = list(responses)
+
+            def abort(self, code="failed"):
+                aborted.append((self.request.url, code))
+
+            def continue_(self):
+                pass
+
+            def fetch(self, **kwargs):
+                return self._responses.pop(0)
+
+            def fulfill(self, **kwargs):
+                fulfilled.append(self.request.url)
+
+        class _FakePage:
+            def __init__(self):
+                self.main_frame = main_frame
+                self._handler = None
+
+            def route(self, pattern, handler):
+                self._handler = handler
+
+            def goto(self, target_url, **kwargs):
+                for req_url, is_nav, responses in route_specs:
+                    self._handler(_FakeRoute(req_url, is_nav, responses))
+                if any(
+                    req_url == entry_url and code == "blockedbyclient"
+                    for req_url, code in aborted
+                ):
+                    raise RuntimeError("net::ERR_BLOCKED_BY_CLIENT")
+
+            def wait_for_timeout(self, ms):
+                pass
+
+            def evaluate(self, js):
+                return [{"text": "Cached", "x0": 1.0, "y0": 1.0, "x1": 20.0, "y1": 15.0}]
+
+            def screenshot(self, **kwargs):
+                return png_bytes
+
+        class _FakeBrowser:
+            def new_page(self, **kwargs):
+                return _FakePage()
+
+            def close(self):
+                pass
+
+        class _FakePW:
+            class chromium:
+                @staticmethod
+                def launch(**kwargs):
+                    return _FakeBrowser()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        fake_pw_mod = types.ModuleType("playwright")
+        fake_sync_mod = types.ModuleType("playwright.sync_api")
+        fake_sync_mod.sync_playwright = lambda: _FakePW()
+        fake_pw_mod.sync_api = fake_sync_mod
+
+        with mock.patch.dict(sys.modules, {"playwright": fake_pw_mod, "playwright.sync_api": fake_sync_mod}):
+            result = ingest_url(entry_url)
+        return result, aborted, fulfilled
+
+    @staticmethod
+    def _ok_resp():
+        resp = mock.MagicMock()
+        resp.status = 200
+        resp.headers = {}
+        return resp
+
+    def test_same_origin_assets_resolve_dns_once_per_unique_host_and_reset_between_sessions(self):
+        n_assets = 25
+        entry_url = "https://Docs.Example.COM/guide"
+        route_specs = [(entry_url, True, [self._ok_resp()])] + [
+            (f"https://docs.example.com/static/asset-{i}.png", False, [self._ok_resp()])
+            for i in range(n_assets)
+        ]
+
+        with mock.patch("inkflow.ingest.socket.getaddrinfo", return_value=self._PUBLIC_ADDRS) as mock_dns:
+            _, aborted, fulfilled = self._run_ingest_url_with_fake_playwright(entry_url, route_specs)
+            self.assertEqual(aborted, [])
+            self.assertEqual(len(fulfilled), n_assets + 1)
+            # 1 lookup for the unique host instead of N + 3
+            self.assertEqual(mock_dns.call_count, 1)
+            # Session cache must be cleared after ingest_url returns
+            self.assertIsNone(_DNS_VALIDATION_CACHE.get())
+
+            # A second sequential ingest_url session starts with an empty cache
+            _, aborted2, fulfilled2 = self._run_ingest_url_with_fake_playwright(entry_url, route_specs)
+            self.assertEqual(aborted2, [])
+            self.assertEqual(len(fulfilled2), n_assets + 1)
+            self.assertEqual(mock_dns.call_count, 2)
+            self.assertIsNone(_DNS_VALIDATION_CACHE.get())
+
+    def test_distinct_hosts_and_ports_resolve_once_each(self):
+        entry_url = "https://example.com/page"
+        route_specs = [
+            (entry_url, True, [self._ok_resp()]),
+            ("https://example.com/a.css", False, [self._ok_resp()]),
+            ("https://cdn.example.com/b.js", False, [self._ok_resp()]),
+            ("https://cdn.example.com/c.js", False, [self._ok_resp()]),
+            ("http://example.com:8080/d.png", False, [self._ok_resp()]),
+            ("http://example.com:8080/e.png", False, [self._ok_resp()]),
+        ]
+
+        with mock.patch("inkflow.ingest.socket.getaddrinfo", return_value=self._PUBLIC_ADDRS) as mock_dns:
+            _, aborted, fulfilled = self._run_ingest_url_with_fake_playwright(entry_url, route_specs)
+            self.assertEqual(aborted, [])
+            self.assertEqual(len(fulfilled), len(route_specs))
+            # 3 unique (host, port) pairs: (example.com, 443), (cdn.example.com, 443), (example.com, 8080)
+            self.assertEqual(mock_dns.call_count, 3)
+
+    def test_expired_ttl_reruns_dns_and_blocks_rebinding(self):
+        now = [100.0]
+        dns_results = [
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
+        ]
+
+        cache: dict = {}
+        token = _DNS_VALIDATION_CACHE.set(cache)
+        try:
+            with (
+                mock.patch("inkflow.ingest.time.monotonic", side_effect=lambda: now[0]),
+                mock.patch("inkflow.ingest.socket.getaddrinfo", side_effect=dns_results) as mock_dns,
+            ):
+                # First call resolves and populates cache
+                self.assertEqual(validate_url("https://rebind.example.test/a"), "https://rebind.example.test/a")
+                self.assertEqual(mock_dns.call_count, 1)
+
+                # Within TTL: served from cache without calling getaddrinfo
+                now[0] += _DNS_CACHE_TTL_S - 1.0
+                self.assertEqual(validate_url("https://rebind.example.test/b"), "https://rebind.example.test/b")
+                self.assertEqual(mock_dns.call_count, 1)
+
+                # Past TTL: re-runs getaddrinfo and blocks newly returned private IP
+                now[0] += 2.0
+                with self.assertRaises(ValueError):
+                    validate_url("https://rebind.example.test/c")
+                self.assertEqual(mock_dns.call_count, 2)
+                self.assertNotIn(("rebind.example.test", 443), cache)
+        finally:
+            cache.clear()
+            _DNS_VALIDATION_CACHE.reset(token)
+
+    def test_failed_and_non_global_dns_results_never_cache(self):
+        cache: dict = {}
+        token = _DNS_VALIDATION_CACHE.set(cache)
+        try:
+            # Non-global IP must never be cached
+            private_addrs = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443))]
+            with mock.patch("inkflow.ingest.socket.getaddrinfo", return_value=private_addrs) as mock_dns:
+                for _ in range(2):
+                    with self.assertRaises(ValueError):
+                        validate_url("https://private.example.test/")
+                self.assertEqual(mock_dns.call_count, 2)
+                self.assertEqual(cache, {})
+
+            # DNS resolution error must never be cached
+            with mock.patch("inkflow.ingest.socket.getaddrinfo", side_effect=socket.gaierror("NXDOMAIN")) as mock_dns:
+                for _ in range(2):
+                    with self.assertRaises(ValueError):
+                        validate_url("https://missing.example.test/")
+                self.assertEqual(mock_dns.call_count, 2)
+                self.assertEqual(cache, {})
+        finally:
+            cache.clear()
+            _DNS_VALIDATION_CACHE.reset(token)
+
+    def test_standalone_validate_url_does_not_cache_across_calls(self):
+        self.assertIsNone(_DNS_VALIDATION_CACHE.get())
+        with mock.patch("inkflow.ingest.socket.getaddrinfo", return_value=self._PUBLIC_ADDRS) as mock_dns:
+            validate_url("https://example.com/one")
+            validate_url("https://example.com/two")
+            self.assertEqual(mock_dns.call_count, 2)
+
+    def test_cached_host_still_blocks_redirects_to_private_ips_and_disallowed_schemes(self):
+        entry_url = "https://public.example.test/start"
+        for target in (
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/admin",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ):
+            with self.subTest(redirect_target=target):
+                redir_resp = mock.MagicMock()
+                redir_resp.status = 302
+                redir_resp.headers = {"location": target}
+                route_specs = [(entry_url, True, [redir_resp])]
+
+                with mock.patch("inkflow.ingest.socket.getaddrinfo", return_value=self._PUBLIC_ADDRS) as mock_dns:
+                    with self.assertRaises(ValueError):
+                        self._run_ingest_url_with_fake_playwright(entry_url, route_specs)
+                    self.assertEqual(mock_dns.call_count, 1)
+                    redir_resp.dispose.assert_called_once()
+                    self.assertIsNone(_DNS_VALIDATION_CACHE.get())
+
+
+@unittest.skipUnless(_playwright_chromium_available(), "Playwright Chromium not available")
+class TestPlaywrightDnsCacheConcurrency(unittest.TestCase):
+    """Concurrency regression test verifying parallel same-origin fetches overlap under DNS latency."""
+
+    def test_same_origin_subresources_overlap_under_simulated_dns_latency(self):
+        n_assets = 20
+        dns_latency_s = 0.025
+        asset_delay_s = 0.060
+
+        lock = threading.Lock()
+        in_flight = 0
+        peak_concurrency = 0
+        assets_served = 0
+        dns_calls = 0
+
+        class _ConcurrencyHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                nonlocal in_flight, peak_concurrency, assets_served
+                if self.path == "/page":
+                    imgs = "".join(
+                        f'<img src="/asset/{i}.png" width="4" height="4" />'
+                        for i in range(n_assets)
+                    )
+                    body = f"<html><body><h1>Parallel</h1>{imgs}</body></html>".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path.startswith("/asset/"):
+                    with lock:
+                        in_flight += 1
+                        if in_flight > peak_concurrency:
+                            peak_concurrency = in_flight
+                    try:
+                        time.sleep(asset_delay_s)
+                        body = (
+                            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+                            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+                        )
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/png")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    finally:
+                        with lock:
+                            in_flight -= 1
+                            assets_served += 1
+                    return
+
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        class _HighBacklogServer(http.server.ThreadingHTTPServer):
+            request_queue_size = 128
+
+        httpd = _HighBacklogServer(("127.0.0.1", 0), _ConcurrencyHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        real_getaddrinfo = socket.getaddrinfo
+
+        def _slow_dns(host, port_arg, *args, **kwargs):
+            nonlocal dns_calls
+            if host == "localhost":
+                with lock:
+                    dns_calls += 1
+                time.sleep(dns_latency_s)
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port_arg or 80)))]
+            return real_getaddrinfo(host, port_arg, *args, **kwargs)
+
+        try:
+            with mock.patch("inkflow.ingest.socket.getaddrinfo", side_effect=_slow_dns):
+                bgra, spans = ingest_url(f"http://localhost:{port}/page", timeout_ms=15000)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        self.assertEqual(bgra.shape[2], 4)
+        self.assertIn("Parallel", [s.text for s in spans.spans])
+        self.assertEqual(assets_served, n_assets)
+        # With per-session DNS caching, localhost is resolved once; without caching it is N + 3 (23)
+        self.assertEqual(dns_calls, 1)
+        # Without caching, 25ms blocking DNS serializes fetches to ~2-3 in-flight; with caching, >=10 overlap
+        self.assertGreaterEqual(peak_concurrency, 10)
+        self.assertIsNone(_DNS_VALIDATION_CACHE.get())
 
 
 if __name__ == "__main__":
